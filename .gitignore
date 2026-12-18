@@ -1,0 +1,28 @@
+# CMake / desktop build outputs
+build/
+out/
+cmake-build-*/
+compile_commands.json
+
+# STM32CubeIDE / embedded build outputs
+Debug/
+Release/
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+
+# Compiled objects and binaries
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.d
+
+# Editor and OS files
+.vscode/
+.cache/
+.DS_Store
+Thumbs.db

@@ -1,26 +1,53 @@
-# STM32CubeMX setup
+# Hardware Bring-Up & Single-Board Self-Test Guide
 
-Create two separate CubeMX projects: `ecu-simulator` and `gateway-logger`.
+This repository builds bare-metal CMSIS firmware directly with `arm-none-eabi-gcc` and `CMake` — no STM32CubeMX code generation step is required.
 
-## Common CAN setup
+## 1. Testing Today Without CAN Transceivers (`SILENT_LOOPBACK` Mode)
 
-1. Enable the CAN peripheral wired to your transceiver (typically `CAN1`).
-2. Select **Normal** mode and configure 500 kbit/s. The exact prescaler and time quanta depend on the MCU clock; CubeMX's timing calculator should report 500 kbit/s.
-3. On the gateway node, set a receive filter that accepts standard IDs `0x100` (`TELEMETRY_POWERTRAIN`) and `0x101` (`ECU_STATUS`) — for example, 16-bit/32-bit mask mode with ID `0x100` and mask `0x7FE`. On the ECU node (if receiving gateway diagnostics), accept `0x200` (`GATEWAY_DIAGNOSTICS`), or use an accept-all filter during initial bring-up.
-4. Generate code using STM32CubeIDE/HAL.
-5. Add `shared/telemetry_protocol.c` to both projects. Add `shared/gateway_monitor.c` to the gateway project.
+Before wiring external `SN65HVD230` transceivers, you can validate the complete `bxCAN` peripheral, hardware 32-bit acceptance filter, `CAN1_RX0_IRQHandler` ISR, lock-free SPSC ring buffer, protocol validator, and `DMA1_Stream6` UART pipeline on the **STM32F407 Discovery** alone:
 
-## ECU simulator
+1. Flash the F407 Discovery via Mini-USB (`CN1`):
+   ```powershell
+   cmake --preset firmware
+   cmake --build --preset firmware
+   .\scripts\flash_f407.ps1
+   ```
+2. **Enter 1-Board Self-Test Mode** (either method works):
+   - **No UART needed**: Hold the blue **`PA0` User Button** while pressing `RESET` (or hold `PA0` for **1.2 seconds** at any time). The **Blue LED (`PD15`)** begins blinking at 2 Hz to confirm `SILENT_LOOPBACK` mode, and the **Green LED (`PD12`)** toggles rapidly as 50 Hz `0x100` frames pass through the real `bxCAN` silicon!
+   - **Via FTDI232 Serial Console** (`PA2`/`PA3` @ `115200 8N1`):
+     ```powershell
+     .\scripts\serial_monitor.ps1
+     ```
+     Type `loopback` and press Enter.
+3. **Inject Real Hardware Faults**:
+   - Press **`PA0` briefly** (or type `inject crc`, `inject skip`, `inject range`, `inject battery`, `inject timeout` in the serial console):
+     - **Red LED (`PD14`)** pulses for 250 ms on `CRC`, `RANGE`, or `COUNTER` faults.
+     - **Orange LED (`PD13`)** lights during `TIMEOUT` (`> 250 ms` without `0x100` or `> 500 ms` without `0x101`).
+   - Type `status` at any time to inspect live `CAN_ESR` silicon counters (`TEC`, `REC`, `LEC`, `BOFF`, FIFO overruns, queue drops, and `0x200` error counts).
 
-- Copy `ecu-simulator/Core` source files into the generated project.
-- Ensure `main.h` declares the generated `hcan1` handle and initialisation functions.
-- The main loop transmits `0x100` every 20 ms and `0x101` every 100 ms using `HAL_GetTick()`.
+## 2. Identifying Your BluePill (`STM32F103C6` vs `STM32F103C8`)
 
-## Gateway/logger
+With `BOOT0 = 1` and your FTDI232 wired to `PA9`/`PA10`, run:
 
-- Enable a UART connected to your board's debug/USB serial path; 115200 baud, 8 data bits, no parity and 1 stop bit are recommended.
-- Retarget `printf` to the UART. CubeIDE examples commonly implement `_write()` using `HAL_UART_Transmit()`.
-- Copy `gateway-logger/Core` source files and the shared source files into the project.
-- In addition to logging incoming `0x100` and `0x101` frames over UART, the gateway publishes `0x200` (`GATEWAY_DIAGNOSTICS`) back onto the CAN bus every 500 ms.
+```powershell
+.\scripts\flash_f103_uart.ps1 -DetectOnly
+```
 
-The supplied `main.c` files are intentionally integration templates, not replacement CubeMX output. Preserve your generated clock, GPIO, CAN and UART initialization routines.
+- `PID 0x0412` → **STM32F103C6** (Low-Density: `32 KB` Flash, `10 KB` SRAM, `_estack = 0x20002800`)
+- `PID 0x0410` → **STM32F103C8** (Medium-Density: `64 KB` Flash, `20 KB` SRAM, `_estack = 0x20005000`)
+
+Running `.\scripts\flash_f103_uart.ps1` (without `-DetectOnly`) automatically flashes and read-back-verifies the matching binary.
+
+## 3. LED Diagnostic Reference
+
+### STM32F407 Discovery (Gateway / Logger)
+- **Green (`PD12`)**: Toggles on every valid received `0x100` / `0x101` frame.
+- **Orange (`PD13`)**: Active during telemetry timeout or `bxCAN` Error Warning / Error Passive (`TEC`/`REC >= 96`).
+- **Red (`PD14`)**: 250 ms pulse on protocol fault (`CRC`/`RANGE`/`COUNTER`); solid during `Bus-Off`.
+- **Blue (`PD15`)**: 80 ms pulse every 500 ms on `0x200` TX (`NORMAL` mode), or steady 2 Hz blink (`SILENT_LOOPBACK` mode).
+
+### STM32F103 BluePill (ECU Simulator — `PC13` Active-Low LED)
+- **Fast 100 ms blink (5 Hz)**: Healthy CAN TX + Gateway `0x200` heartbeat received!
+- **Medium 250 ms blink (2 Hz)**: Healthy CAN TX (no `0x200` received yet).
+- **Slow 900 ms blink**: Waiting for CAN bus peer ACK (`TEC`/`REC` warning — e.g. transceiver not connected).
+- **Double-strobe burst**: `Bus-Off` state (automatic ISO 11898-1 `ABOM` recovery enabled).

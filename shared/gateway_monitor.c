@@ -1,5 +1,7 @@
 #include "gateway_monitor.h"
 
+#include <stddef.h>
+
 static uint8_t sat_inc_u8(uint8_t value)
 {
     return (value < 255U) ? (uint8_t)(value + 1U) : 255U;
@@ -170,4 +172,15 @@ void gateway_monitor_build_diagnostics(const gateway_monitor_t *monitor,
     };
 
     telemetry_encode_gateway_diagnostics(&diag, frame);
+}
+
+void gateway_monitor_reset_diagnostics(gateway_monitor_t *monitor)
+{
+    if (monitor == NULL) {
+        return;
+    }
+    monitor->crc_error_count = 0U;
+    monitor->range_error_count = 0U;
+    monitor->counter_error_count = 0U;
+    monitor->rx_frame_count = 0U;
 }

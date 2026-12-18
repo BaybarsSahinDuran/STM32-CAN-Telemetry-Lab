@@ -62,5 +62,6 @@ void gateway_monitor_tick(gateway_monitor_t *monitor, uint32_t now_ms);
 void gateway_monitor_build_diagnostics(const gateway_monitor_t *monitor,
                                        uint8_t rolling_counter,
                                        uint8_t frame[TELEMETRY_CAN_DLC]);
+void gateway_monitor_reset_diagnostics(gateway_monitor_t *monitor);
 
 #endif

@@ -1,14 +1,94 @@
 #include "gateway_logger.h"
 
-#include <stdio.h>
+/*
+ * Deterministic, bounds-checked ASCII formatter.
+ * Avoids pulling newlib <stdio.h> _svfprintf_r / _malloc_r / _sbrk into bare-metal
+ * Cortex-M firmware images and keeps stack usage tiny and predictable.
+ */
+typedef struct {
+    char *buf;
+    size_t cap;
+    size_t len;
+} fmt_buf_t;
 
-static gateway_monitor_t monitor;
-static gateway_logger_write_fn custom_writer;
-static uint32_t last_timeout_report_ms;
-static bool timeout_reported;
-static uint32_t last_status_timeout_report_ms;
-static bool status_timeout_reported;
-static uint8_t diag_rolling_counter;
+static void fmt_init(fmt_buf_t *f, char *buffer, size_t capacity)
+{
+    f->buf = buffer;
+    f->cap = capacity;
+    f->len = 0U;
+    if (buffer != NULL && capacity > 0U) {
+        buffer[0] = '\0';
+    }
+}
+
+static void fmt_char(fmt_buf_t *f, char c)
+{
+    if (f->buf == NULL || f->cap == 0U) {
+        return;
+    }
+    if ((f->len + 1U) < f->cap) {
+        f->buf[f->len++] = c;
+        f->buf[f->len] = '\0';
+    }
+}
+
+static void fmt_str(fmt_buf_t *f, const char *s)
+{
+    size_t i = 0U;
+
+    if (s == NULL) {
+        return;
+    }
+    while (s[i] != '\0') {
+        fmt_char(f, s[i]);
+        ++i;
+    }
+}
+
+static void fmt_u32(fmt_buf_t *f, uint32_t value)
+{
+    char tmp[10];
+    size_t n = 0U;
+
+    if (value == 0U) {
+        fmt_char(f, '0');
+        return;
+    }
+    while (value > 0U) {
+        tmp[n++] = (char)('0' + (value % 10U));
+        value /= 10U;
+    }
+    while (n > 0U) {
+        --n;
+        fmt_char(f, tmp[n]);
+    }
+}
+
+static void fmt_i32(fmt_buf_t *f, int32_t value)
+{
+    if (value < 0) {
+        uint32_t mag = (uint32_t)(-(value + 1)) + 1U;
+        fmt_char(f, '-');
+        fmt_u32(f, mag);
+    } else {
+        fmt_u32(f, (uint32_t)value);
+    }
+}
+
+static void fmt_u32_pad2(fmt_buf_t *f, uint32_t value)
+{
+    if (value < 10U) {
+        fmt_char(f, '0');
+    }
+    fmt_u32(f, value);
+}
+
+static void fmt_hex8(fmt_buf_t *f, uint8_t value)
+{
+    static const char HEX_DIGITS[] = "0123456789ABCDEF";
+    fmt_char(f, HEX_DIGITS[(value >> 4U) & 0x0FU]);
+    fmt_char(f, HEX_DIGITS[value & 0x0FU]);
+}
 
 static const char *range_field_message(gateway_range_field_t field)
 {
@@ -49,13 +129,55 @@ static const char *ecu_state_name(ecu_state_t state)
     }
 }
 
-static size_t finalize_formatted(int written, char *buffer, size_t buffer_size)
+static const char *can_mode_name(can_operating_mode_t mode)
 {
-    if (written < 0) {
-        buffer[0] = '\0';
-        return 0U;
+    switch (mode) {
+    case CAN_OPERATING_NORMAL:
+        return "NORMAL";
+    case CAN_OPERATING_LOOPBACK:
+        return "LOOPBACK";
+    case CAN_OPERATING_SILENT_LOOPBACK:
+        return "SILENT_LOOPBACK";
+    default:
+        return "UNKNOWN";
     }
-    return ((size_t)written >= buffer_size) ? (buffer_size - 1U) : (size_t)written;
+}
+
+static const char *can_lec_name(can_lec_t lec)
+{
+    switch (lec) {
+    case CAN_LEC_NONE:
+        return "NONE";
+    case CAN_LEC_STUFF:
+        return "STUFF";
+    case CAN_LEC_FORM:
+        return "FORM";
+    case CAN_LEC_ACK:
+        return "ACK";
+    case CAN_LEC_BIT_RECESSIVE:
+        return "BIT_REC";
+    case CAN_LEC_BIT_DOMINANT:
+        return "BIT_DOM";
+    case CAN_LEC_CRC:
+        return "CRC";
+    case CAN_LEC_UNCHANGED:
+    default:
+        return "IDLE";
+    }
+}
+
+static const char *can_err_state_name(const can_bus_health_t *health)
+{
+    if (health->bus_off) {
+        return "BUS_OFF";
+    }
+    if (health->error_passive) {
+        return "ERR_PASSIVE";
+    }
+    if (health->error_warning) {
+        return "ERR_WARN";
+    }
+    return "ERR_ACTIVE";
 }
 
 size_t gateway_logger_format_status(const gateway_monitor_t *monitor_state,
@@ -63,52 +185,54 @@ size_t gateway_logger_format_status(const gateway_monitor_t *monitor_state,
                                     char *buffer,
                                     size_t buffer_size)
 {
-    int written;
+    fmt_buf_t f;
 
     if (monitor_state == NULL || buffer == NULL || buffer_size == 0U) {
         return 0U;
     }
+    fmt_init(&f, buffer, buffer_size);
 
     if ((monitor_state->fault_flags & GATEWAY_FAULT_CRC) != 0U) {
-        written = snprintf(buffer, buffer_size,
-                           "FAULT   crc: checksum mismatch\r\n");
+        fmt_str(&f, "FAULT   crc: checksum mismatch\r\n");
     } else if ((monitor_state->fault_flags & GATEWAY_FAULT_RANGE) != 0U) {
-        written = snprintf(buffer, buffer_size,
-                           "FAULT   payload: %s\r\n",
-                           range_field_message(monitor_state->last_range_field));
+        fmt_str(&f, "FAULT   payload: ");
+        fmt_str(&f, range_field_message(monitor_state->last_range_field));
+        fmt_str(&f, "\r\n");
     } else if ((monitor_state->fault_flags & GATEWAY_FAULT_COUNTER) != 0U) {
-        written = snprintf(buffer, buffer_size,
-                           "FAULT   counter: expected=%u received=%u\r\n",
-                           (unsigned)monitor_state->last_expected_counter,
-                           (unsigned)monitor_state->last_received_counter);
+        fmt_str(&f, "FAULT   counter: expected=");
+        fmt_u32(&f, monitor_state->last_expected_counter);
+        fmt_str(&f, " received=");
+        fmt_u32(&f, monitor_state->last_received_counter);
+        fmt_str(&f, "\r\n");
     } else if ((monitor_state->fault_flags & GATEWAY_FAULT_TIMEOUT) != 0U) {
         uint32_t elapsed_ms = now_ms - monitor_state->last_rx_ms;
-        written = snprintf(buffer, buffer_size,
-                           "FAULT   timeout: no telemetry received for %lu ms\r\n",
-                           (unsigned long)elapsed_ms);
+        fmt_str(&f, "FAULT   timeout: no telemetry received for ");
+        fmt_u32(&f, elapsed_ms);
+        fmt_str(&f, " ms\r\n");
     } else if (monitor_state->has_received_frame) {
-        written = snprintf(
-            buffer, buffer_size,
-            "OK      rpm=%u speed=%u.%u km/h coolant=%d C throttle=%u%% counter=%u\r\n",
-            (unsigned)monitor_state->latest.rpm,
-            (unsigned)(monitor_state->latest.speed_deci_kph / 10U),
-            (unsigned)(monitor_state->latest.speed_deci_kph % 10U),
-            (int)monitor_state->latest.coolant_c,
-            (unsigned)monitor_state->latest.throttle_percent,
-            (unsigned)monitor_state->latest.rolling_counter);
-    } else {
-        buffer[0] = '\0';
-        return 0U;
+        fmt_str(&f, "OK      rpm=");
+        fmt_u32(&f, monitor_state->latest.rpm);
+        fmt_str(&f, " speed=");
+        fmt_u32(&f, (uint32_t)monitor_state->latest.speed_deci_kph / 10U);
+        fmt_char(&f, '.');
+        fmt_u32(&f, (uint32_t)monitor_state->latest.speed_deci_kph % 10U);
+        fmt_str(&f, " km/h coolant=");
+        fmt_i32(&f, monitor_state->latest.coolant_c);
+        fmt_str(&f, " C throttle=");
+        fmt_u32(&f, monitor_state->latest.throttle_percent);
+        fmt_str(&f, "% counter=");
+        fmt_u32(&f, monitor_state->latest.rolling_counter);
+        fmt_str(&f, "\r\n");
     }
 
-    return finalize_formatted(written, buffer, buffer_size);
+    return f.len;
 }
 
 size_t gateway_logger_format_ecu_status(const gateway_monitor_t *monitor_state,
                                         char *buffer,
                                         size_t buffer_size)
 {
-    int written;
+    fmt_buf_t f;
 
     if (monitor_state == NULL || buffer == NULL || buffer_size == 0U) {
         return 0U;
@@ -120,141 +244,230 @@ size_t gateway_logger_format_ecu_status(const gateway_monitor_t *monitor_state,
         return gateway_logger_format_status(monitor_state, 0U, buffer, buffer_size);
     }
 
+    fmt_init(&f, buffer, buffer_size);
     if (!monitor_state->has_received_status) {
-        buffer[0] = '\0';
         return 0U;
     }
 
-    written = snprintf(
-        buffer, buffer_size,
-        "STATUS  state=%s battery=%u.%02u V flags=0x%02X uptime=%us counter=%u\r\n",
-        ecu_state_name(monitor_state->latest_status.state),
-        (unsigned)(monitor_state->latest_status.battery_mv / 1000U),
-        (unsigned)((monitor_state->latest_status.battery_mv % 1000U) / 10U),
-        (unsigned)monitor_state->latest_status.status_flags,
-        (unsigned)monitor_state->latest_status.uptime_sec,
-        (unsigned)monitor_state->latest_status.rolling_counter);
+    fmt_str(&f, "STATUS  state=");
+    fmt_str(&f, ecu_state_name(monitor_state->latest_status.state));
+    fmt_str(&f, " battery=");
+    fmt_u32(&f, (uint32_t)monitor_state->latest_status.battery_mv / 1000U);
+    fmt_char(&f, '.');
+    fmt_u32_pad2(&f, ((uint32_t)monitor_state->latest_status.battery_mv % 1000U) / 10U);
+    fmt_str(&f, " V flags=0x");
+    fmt_hex8(&f, monitor_state->latest_status.status_flags);
+    fmt_str(&f, " uptime=");
+    fmt_u32(&f, monitor_state->latest_status.uptime_sec);
+    fmt_str(&f, "s counter=");
+    fmt_u32(&f, monitor_state->latest_status.rolling_counter);
+    fmt_str(&f, "\r\n");
 
-    return finalize_formatted(written, buffer, buffer_size);
+    return f.len;
 }
 
-static void emit_line(const char *line)
+size_t gateway_logger_format_bus_health(const can_bus_health_t *health,
+                                        const gateway_monitor_t *monitor_state,
+                                        char *buffer,
+                                        size_t buffer_size)
 {
-    if (custom_writer != NULL) {
-        custom_writer(line);
-    } else {
-        printf("%s", line);
+    fmt_buf_t f;
+
+    if (health == NULL || monitor_state == NULL || buffer == NULL ||
+        buffer_size == 0U) {
+        return 0U;
+    }
+    fmt_init(&f, buffer, buffer_size);
+
+    fmt_str(&f, "BUS     mode=");
+    fmt_str(&f, can_mode_name(health->mode));
+    fmt_str(&f, " state=");
+    fmt_str(&f, can_err_state_name(health));
+    fmt_str(&f, " tec=");
+    fmt_u32(&f, health->tec);
+    fmt_str(&f, " rec=");
+    fmt_u32(&f, health->rec);
+    fmt_str(&f, " lec=");
+    fmt_str(&f, can_lec_name(health->last_error_code));
+    fmt_str(&f, " boff=");
+    fmt_u32(&f, health->bus_off_events);
+    fmt_str(&f, " ovr=");
+    fmt_u32(&f, health->rx_fifo_overruns);
+    fmt_str(&f, " qdrop=");
+    fmt_u32(&f, health->rx_queue_drops);
+    fmt_str(&f, " txdrop=");
+    fmt_u32(&f, health->tx_mailbox_drops);
+    fmt_str(&f, " rx=");
+    fmt_u32(&f, monitor_state->rx_frame_count);
+    fmt_str(&f, " crc_err=");
+    fmt_u32(&f, monitor_state->crc_error_count);
+    fmt_str(&f, " rng_err=");
+    fmt_u32(&f, monitor_state->range_error_count);
+    fmt_str(&f, " cnt_err=");
+    fmt_u32(&f, monitor_state->counter_error_count);
+    fmt_str(&f, "\r\n");
+
+    return f.len;
+}
+
+static void emit_buffer(const gateway_logger_t *logger,
+                        const char *line,
+                        size_t length)
+{
+    if (logger != NULL && logger->sink != NULL && length > 0U) {
+        logger->sink(line, length, logger->sink_ctx);
     }
 }
 
-static void report_powertrain_status(uint32_t now_ms)
+void gateway_logger_init(gateway_logger_t *logger,
+                         gateway_logger_sink_fn sink,
+                         void *sink_ctx)
 {
-    char line[128];
-
-    if (gateway_logger_format_status(&monitor, now_ms, line, sizeof(line)) > 0U) {
-        emit_line(line);
+    if (logger == NULL) {
+        return;
     }
+
+    gateway_monitor_init(&logger->monitor);
+    logger->sink = sink;
+    logger->sink_ctx = sink_ctx;
+    logger->last_timeout_report_ms = 0U;
+    logger->timeout_reported = false;
+    logger->last_status_timeout_report_ms = 0U;
+    logger->status_timeout_reported = false;
+    logger->diag_rolling_counter = 0U;
 }
 
-static void report_ecu_status(void)
+void gateway_logger_receive_powertrain(gateway_logger_t *logger,
+                                       const uint8_t frame[TELEMETRY_CAN_DLC],
+                                       uint32_t now_ms)
 {
-    char line[128];
+    char line[160];
+    size_t len;
 
-    if (gateway_logger_format_ecu_status(&monitor, line, sizeof(line)) > 0U) {
-        emit_line(line);
+    if (logger == NULL || frame == NULL) {
+        return;
     }
-}
 
-void gateway_logger_set_writer(gateway_logger_write_fn writer)
-{
-    custom_writer = writer;
-}
-
-void gateway_logger_receive(const uint8_t frame[8], uint32_t now_ms)
-{
-    gateway_monitor_receive(&monitor, frame, now_ms);
-    if ((monitor.fault_flags & GATEWAY_FAULT_TIMEOUT) == 0U) {
-        timeout_reported = false;
+    gateway_monitor_receive(&logger->monitor, frame, now_ms);
+    if ((logger->monitor.fault_flags & GATEWAY_FAULT_TIMEOUT) == 0U) {
+        logger->timeout_reported = false;
     }
-    report_powertrain_status(now_ms);
+
+    len = gateway_logger_format_status(&logger->monitor, now_ms, line, sizeof(line));
+    emit_buffer(logger, line, len);
 }
 
-void gateway_logger_receive_ecu_status(const uint8_t frame[8], uint32_t now_ms)
+void gateway_logger_receive_ecu_status(gateway_logger_t *logger,
+                                       const uint8_t frame[TELEMETRY_CAN_DLC],
+                                       uint32_t now_ms)
 {
-    gateway_monitor_receive_ecu_status(&monitor, frame, now_ms);
-    if ((monitor.fault_flags & GATEWAY_FAULT_STATUS_TIMEOUT) == 0U) {
-        status_timeout_reported = false;
+    char line[160];
+    size_t len;
+
+    if (logger == NULL || frame == NULL) {
+        return;
     }
-    report_ecu_status();
+
+    gateway_monitor_receive_ecu_status(&logger->monitor, frame, now_ms);
+    if ((logger->monitor.fault_flags & GATEWAY_FAULT_STATUS_TIMEOUT) == 0U) {
+        logger->status_timeout_reported = false;
+    }
+
+    len = gateway_logger_format_ecu_status(&logger->monitor, line, sizeof(line));
+    emit_buffer(logger, line, len);
 }
 
-bool gateway_logger_receive_can(uint32_t std_id,
-                                const uint8_t frame[8],
+bool gateway_logger_receive_can(gateway_logger_t *logger,
+                                uint16_t std_id,
+                                const uint8_t frame[TELEMETRY_CAN_DLC],
                                 uint32_t now_ms)
 {
+    if (logger == NULL || frame == NULL) {
+        return false;
+    }
+
     if (std_id == TELEMETRY_CAN_ID_POWERTRAIN) {
-        gateway_logger_receive(frame, now_ms);
+        gateway_logger_receive_powertrain(logger, frame, now_ms);
         return true;
     }
     if (std_id == TELEMETRY_CAN_ID_ECU_STATUS) {
-        gateway_logger_receive_ecu_status(frame, now_ms);
+        gateway_logger_receive_ecu_status(logger, frame, now_ms);
         return true;
     }
     return false;
 }
 
-void gateway_logger_tick(uint32_t now_ms)
+void gateway_logger_tick(gateway_logger_t *logger, uint32_t now_ms)
 {
-    gateway_monitor_tick(&monitor, now_ms);
+    if (logger == NULL) {
+        return;
+    }
 
-    if ((monitor.fault_flags & GATEWAY_FAULT_TIMEOUT) != 0U) {
-        if (!timeout_reported ||
-            (uint32_t)(now_ms - last_timeout_report_ms) >= GATEWAY_TIMEOUT_MS) {
-            /* Clear already-reported per-frame flags while preserving timeout bits */
-            monitor.fault_flags &= ~(GATEWAY_FAULT_CRC |
-                                     GATEWAY_FAULT_RANGE |
-                                     GATEWAY_FAULT_COUNTER);
-            last_timeout_report_ms = now_ms;
-            timeout_reported = true;
-            report_powertrain_status(now_ms);
+    gateway_monitor_tick(&logger->monitor, now_ms);
+
+    if ((logger->monitor.fault_flags & GATEWAY_FAULT_TIMEOUT) != 0U) {
+        if (!logger->timeout_reported ||
+            (uint32_t)(now_ms - logger->last_timeout_report_ms) >=
+                GATEWAY_TIMEOUT_MS) {
+            char line[128];
+            size_t len;
+
+            logger->monitor.fault_flags &= ~(GATEWAY_FAULT_CRC |
+                                             GATEWAY_FAULT_RANGE |
+                                             GATEWAY_FAULT_COUNTER);
+            logger->last_timeout_report_ms = now_ms;
+            logger->timeout_reported = true;
+            len = gateway_logger_format_status(
+                &logger->monitor, now_ms, line, sizeof(line));
+            emit_buffer(logger, line, len);
         }
     }
 
-    if ((monitor.fault_flags & GATEWAY_FAULT_STATUS_TIMEOUT) != 0U) {
-        if (!status_timeout_reported ||
-            (uint32_t)(now_ms - last_status_timeout_report_ms) >=
+    if ((logger->monitor.fault_flags & GATEWAY_FAULT_STATUS_TIMEOUT) != 0U) {
+        if (!logger->status_timeout_reported ||
+            (uint32_t)(now_ms - logger->last_status_timeout_report_ms) >=
                 GATEWAY_ECU_STATUS_TIMEOUT_MS) {
             char line[128];
-            uint32_t elapsed_ms = now_ms - monitor.last_status_rx_ms;
-            int written = snprintf(
-                line, sizeof(line),
-                "FAULT   timeout: no ecu status received for %lu ms\r\n",
-                (unsigned long)elapsed_ms);
+            fmt_buf_t f;
+            uint32_t elapsed_ms = now_ms - logger->monitor.last_status_rx_ms;
 
-            monitor.fault_flags &= ~(GATEWAY_FAULT_CRC |
-                                     GATEWAY_FAULT_RANGE |
-                                     GATEWAY_FAULT_COUNTER);
-            last_status_timeout_report_ms = now_ms;
-            status_timeout_reported = true;
-            if (finalize_formatted(written, line, sizeof(line)) > 0U) {
-                emit_line(line);
-            }
+            fmt_init(&f, line, sizeof(line));
+            fmt_str(&f, "FAULT   timeout: no ecu status received for ");
+            fmt_u32(&f, elapsed_ms);
+            fmt_str(&f, " ms\r\n");
+
+            logger->monitor.fault_flags &= ~(GATEWAY_FAULT_CRC |
+                                             GATEWAY_FAULT_RANGE |
+                                             GATEWAY_FAULT_COUNTER);
+            logger->last_status_timeout_report_ms = now_ms;
+            logger->status_timeout_reported = true;
+            emit_buffer(logger, line, f.len);
         }
     }
 }
 
-void gateway_logger_build_diagnostics(uint8_t frame[8])
+void gateway_logger_build_diagnostics(gateway_logger_t *logger,
+                                      uint8_t frame[TELEMETRY_CAN_DLC])
 {
-    gateway_monitor_build_diagnostics(&monitor, diag_rolling_counter++, frame);
+    if (logger == NULL || frame == NULL) {
+        return;
+    }
+
+    gateway_monitor_build_diagnostics(
+        &logger->monitor, logger->diag_rolling_counter++, frame);
 }
 
-void gateway_logger_init(void)
+void gateway_logger_report_bus_health(gateway_logger_t *logger,
+                                      const can_bus_health_t *health)
 {
-    gateway_monitor_init(&monitor);
-    custom_writer = NULL;
-    last_timeout_report_ms = 0U;
-    timeout_reported = false;
-    last_status_timeout_report_ms = 0U;
-    status_timeout_reported = false;
-    diag_rolling_counter = 0U;
+    char line[192];
+    size_t len;
+
+    if (logger == NULL || health == NULL) {
+        return;
+    }
+
+    len = gateway_logger_format_bus_health(
+        health, &logger->monitor, line, sizeof(line));
+    emit_buffer(logger, line, len);
 }

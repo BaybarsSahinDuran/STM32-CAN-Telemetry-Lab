@@ -8,12 +8,28 @@
   "configurePresets": [
     {
       "name": "default",
-      "displayName": "Default (Debug / Ninja)",
-      "description": "Host debug build with Ninja for unit testing",
+      "displayName": "Host Unit Tests (x86_64 / Ninja)",
+      "description": "Desktop build for protocol, monitor, logger, and lock-free ring buffer tests",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/default",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
+        "BUILD_FIRMWARE": "OFF",
+        "BUILD_TESTING": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "firmware",
+      "displayName": "STM32 Firmware (ARM Cortex-M3/M4 / Ninja)",
+      "description": "Cross-compiles gateway_logger_f407vg, ecu_simulator_f103c6, and ecu_simulator_f103c8",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/firmware",
+      "toolchainFile": "${sourceDir}/cmake/arm-none-eabi-toolchain.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_FIRMWARE": "ON",
+        "BUILD_TESTING": "OFF",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
     }
@@ -22,6 +38,10 @@
     {
       "name": "default",
       "configurePreset": "default"
+    },
+    {
+      "name": "firmware",
+      "configurePreset": "firmware"
     }
   ],
   "testPresets": [

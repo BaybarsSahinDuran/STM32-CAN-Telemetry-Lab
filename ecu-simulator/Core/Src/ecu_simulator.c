@@ -99,6 +99,14 @@ void ecu_simulator_trigger_next_fault(ecu_simulator_t *ecu, uint32_t now_ms)
         (uint8_t)((ecu->fault_cycle_index + 1U) % FAULT_CYCLE_LENGTH);
 }
 
+static void update_uptime(ecu_simulator_t *ecu, uint32_t now_ms)
+{
+    uint32_t seconds = (uint32_t)(now_ms - ecu->uptime_mark_ms) / 1000U;
+
+    ecu->uptime_sec += seconds;
+    ecu->uptime_mark_ms += seconds * 1000U;
+}
+
 void ecu_simulator_step(ecu_simulator_t *ecu, uint32_t now_ms)
 {
     uint8_t frame[TELEMETRY_CAN_DLC];
@@ -111,6 +119,8 @@ void ecu_simulator_step(ecu_simulator_t *ecu, uint32_t now_ms)
         ecu->started = true;
         ecu->start_ms = now_ms;
     }
+    update_uptime(ecu, now_ms); /* The mark starts at 0, the tick value at reset */
+
     /* Latched so INIT cannot return when the 32-bit tick wraps */
     if ((uint32_t)(now_ms - ecu->start_ms) >= ECU_INIT_DURATION_MS) {
         ecu->init_complete = true;
@@ -128,7 +138,7 @@ void ecu_simulator_step(ecu_simulator_t *ecu, uint32_t now_ms)
         TELEMETRY_PERIOD_POWERTRAIN_MS) {
         uint32_t speed_wave = triangle_wave_u32(now_ms, 18000U, 1450U);
         uint32_t gear_saw = ((now_ms % 4500U) * 3400U) / 4500U;
-        uint32_t warmup = now_ms / 1000U;
+        uint32_t warmup = ecu->uptime_sec;
         int32_t coolant = (warmup < 16U) ? (int32_t)(78U + warmup) : 94;
         ecu_fault_inject_t injected = ECU_FAULT_INJECT_NONE;
         telemetry_powertrain_t pt;
@@ -228,7 +238,7 @@ void ecu_simulator_step(ecu_simulator_t *ecu, uint32_t now_ms)
         }
         st.status_flags = flags;
         st.battery_mv = (uint16_t)battery_mv;
-        st.uptime_sec = (uint16_t)(now_ms / 1000U);
+        st.uptime_sec = (uint16_t)ecu->uptime_sec;
         st.rolling_counter = ecu->status_counter++;
 
         if (ecu->pending_fault == ECU_FAULT_INJECT_BATTERY_RANGE) {

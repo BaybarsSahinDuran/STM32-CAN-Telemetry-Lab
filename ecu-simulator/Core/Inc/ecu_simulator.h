@@ -47,6 +47,8 @@ typedef struct {
 
 typedef struct {
     uint32_t start_ms;
+    uint32_t uptime_sec;     /* Counted, so it continues when the tick wraps */
+    uint32_t uptime_mark_ms; /* Tick at the last full second */
     bool started;
     bool init_complete;
 

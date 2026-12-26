@@ -197,6 +197,26 @@ static void check_long_run(uint32_t start_ms, uint32_t chunks)
     assert(left_init);
 }
 
+static void test_uptime_continues_after_tick_wrap(void)
+{
+    ecu_simulator_t ecu;
+
+    ecu_simulator_init(&ecu);
+    ecu_simulator_step(&ecu, 5999U);
+    assert(ecu.uptime_sec == 5U);
+    ecu_simulator_step(&ecu, 6000U);
+    assert(ecu.uptime_sec == 6U);
+
+    /* 2^32 ms = 4294967.296 s */
+    ecu_simulator_step(&ecu, UINT32_MAX);
+    assert(ecu.uptime_sec == 4294967U);
+    ecu_simulator_step(&ecu, 703U);
+    assert(ecu.uptime_sec == 4294967U);
+    ecu_simulator_step(&ecu, 704U);
+    assert(ecu.uptime_sec == 4294968U);
+    assert(ecu.latest_coolant_c != 78); /* No second warm-up */
+}
+
 static void test_long_run_and_tick_wrap(void)
 {
     check_long_run(0U, 360U);                  /* One hour from boot */
@@ -611,6 +631,7 @@ static void test_null_safety(void)
 int main(void)
 {
     test_periods();
+    test_uptime_continues_after_tick_wrap();
     test_long_run_and_tick_wrap();
     test_init_to_running();
     test_single_frame_injections();

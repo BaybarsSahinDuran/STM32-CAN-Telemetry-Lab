@@ -87,6 +87,31 @@ if(NOT BUILD_FIRMWARE)
             firmware/common
         )
 
+        # Virtual CAN bench: real ECU and gateway application code on a simulated bus
+        add_library(virtual_bench STATIC
+            tests/bench/virtual_bench.c
+            tests/bench/bench_scenarios.c
+            ecu-simulator/Core/Src/ecu_simulator.c
+        )
+        target_include_directories(virtual_bench PUBLIC
+            tests/bench
+            ecu-simulator/Core/Inc
+            firmware/common
+        )
+        target_link_libraries(virtual_bench
+            PUBLIC gateway_logger
+            PRIVATE telemetry_warnings
+        )
+
+        add_host_unit_test(system_tests         tests/system_tests.c         virtual_bench)
+        target_compile_definitions(system_tests PRIVATE
+            BENCH_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/golden"
+        )
+
+        # Prints the gateway UART log of a bench scenario (docs/virtual-bench.md)
+        add_executable(bench_demo tools/bench_demo.c)
+        target_link_libraries(bench_demo PRIVATE virtual_bench telemetry_warnings)
+
         # Reliability layer and gateway main(), both included by the test, against tests/fakes/guard/stm32f4xx.h
         add_host_unit_test(system_guard_tests   tests/system_guard_tests.c   gateway_logger)
         target_sources(system_guard_tests PRIVATE firmware/common/crash_record.c)

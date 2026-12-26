@@ -33,8 +33,8 @@ With `BOOT0 = 1` and your FTDI232 wired to `PA9`/`PA10`, run:
 .\scripts\flash_f103_uart.ps1 -DetectOnly
 ```
 
-- `PID 0x0412` → **STM32F103C6** (Low-Density: `32 KB` Flash, `10 KB` SRAM, `_estack = 0x20002800`)
-- `PID 0x0410` → **STM32F103C8** (Medium-Density: `64 KB` Flash, `20 KB` SRAM, `_estack = 0x20005000`)
+- `PID 0x0412` → **STM32F103C6** (Low-Density: `32 KB` Flash, `10 KB` SRAM)
+- `PID 0x0410` → **STM32F103C8** (Medium-Density: `64 KB` Flash, `20 KB` SRAM)
 
 Running `.\scripts\flash_f103_uart.ps1` (without `-DetectOnly`) automatically flashes and read-back-verifies the matching binary.
 
@@ -50,6 +50,8 @@ Running `.\scripts\flash_f103_uart.ps1` (without `-DetectOnly`) automatically fl
 | Blue (`PD15`) | 80 ms pulse per queued `0x200`; steady 2 Hz blink in `SILENT_LOOPBACK` mode |
 
 ### STM32F103 BluePill (ECU Simulator, `PC13`)
+
+For the first 3.6 s after a watchdog reset or a crash, `PC13` is on with short gaps instead: 1 gap per 1.2 s after a watchdog reset, 2 gaps after a crash (see [reliability.md](reliability.md)).
 
 The highest matching row wins. Flash groups repeat every 1.2 s.
 

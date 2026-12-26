@@ -6,6 +6,8 @@
  *          (Remapped so PA11/PA12 remain free for Micro-USB power/bootloader)
  *   PC13 : Onboard active-low diagnostic LED, highest priority first
  *          (flash groups repeat every 1.2 s):
+ *          - on with short gaps : First 3.6 s after a watchdog reset (1 gap per
+ *                                 1.2 s) or a crash (2 gaps); then as below
  *          - 2 flashes          : Bus-Off state
  *          - 3 flashes          : CAN not running (init failed, bus never idle,
  *                                 or self-test frames not coming back)
@@ -24,6 +26,7 @@
 #include "bsp_f103.h"
 #include "bxcan_driver.h"
 #include "ecu_simulator.h"
+#include "system_guard.h"
 #include "telemetry_protocol.h"
 
 #define FAULT_PIN_DEBOUNCE_MS      30U
@@ -33,6 +36,7 @@
 #define LED_FLASH_CYCLE_MS 1200U
 #define LED_FLASH_SLOT_MS  250U
 #define LED_FLASH_ON_MS    100U
+#define LED_RESET_CODE_MS  (3U * LED_FLASH_CYCLE_MS)
 
 typedef struct {
     uint32_t last_rx_ms;
@@ -87,6 +91,35 @@ static void poll_fault_trigger_pin(uint32_t now_ms)
     }
 }
 
+static bool led_flash_group(uint32_t elapsed_ms, uint32_t flashes)
+{
+    uint32_t phase = elapsed_ms % LED_FLASH_CYCLE_MS;
+
+    return (phase / LED_FLASH_SLOT_MS) < flashes &&
+           (phase % LED_FLASH_SLOT_MS) < LED_FLASH_ON_MS;
+}
+
+/* Inverted flash groups, so they cannot be confused with the CAN codes */
+static bool show_reset_code(uint32_t now_ms, reset_cause_t cause)
+{
+    static bool finished; /* Keeps it from returning when the tick wraps */
+    uint32_t gaps;
+
+    if (cause == RESET_CAUSE_WATCHDOG) {
+        gaps = 1U;
+    } else if (cause == RESET_CAUSE_CRASH) {
+        gaps = 2U;
+    } else {
+        return false;
+    }
+    if (finished || now_ms >= LED_RESET_CODE_MS) {
+        finished = true;
+        return false;
+    }
+    bsp_f103_led_set(!led_flash_group(now_ms, gaps));
+    return true;
+}
+
 static void update_diagnostic_led(uint32_t now_ms,
                                   can_operating_mode_t mode,
                                   bool can_started,
@@ -111,9 +144,7 @@ static void update_diagnostic_led(uint32_t now_ms,
     }
 
     if (flashes != 0U) {
-        uint32_t phase = now_ms % LED_FLASH_CYCLE_MS;
-        bsp_f103_led_set((phase / LED_FLASH_SLOT_MS) < flashes &&
-                         (phase % LED_FLASH_SLOT_MS) < LED_FLASH_ON_MS);
+        bsp_f103_led_set(led_flash_group(now_ms, flashes));
         return;
     }
 
@@ -133,6 +164,7 @@ int main(void)
     can_operating_mode_t mode;
     bxcan_status_t can_st;
     bool can_started;
+    reset_cause_t reset_cause = system_guard_boot()->cause;
 
     bsp_f103_init();
     ecu_simulator_init(&g_ecu);
@@ -154,6 +186,9 @@ int main(void)
             0U, TELEMETRY_CAN_ID_GATEWAY_DIAG, 0x7FFU);
     }
 
+    /* Last, because the boot steps above may block (crystal, CAN handshake) */
+    (void)system_guard_start(bsp_f103_millis);
+
     for (;;) {
         uint32_t now_ms = bsp_f103_millis();
         can_frame_t rx_frame;
@@ -174,6 +209,11 @@ int main(void)
         now_ms = bsp_f103_millis();
         poll_fault_trigger_pin(now_ms);
         bxcan_get_health(&health);
-        update_diagnostic_led(now_ms, mode, can_started, &health);
+        if (!show_reset_code(now_ms, reset_cause)) {
+            update_diagnostic_led(now_ms, mode, can_started, &health);
+        }
+
+        /* The only watchdog refresh: a full pass, and the tick is alive */
+        system_guard_refresh(bsp_f103_millis());
     }
 }

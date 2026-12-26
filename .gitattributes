@@ -1,0 +1,2 @@
+# UART captures are compared byte for byte, including the CR LF the gateway sends
+tests/bench/golden/*.log -text whitespace=cr-at-eol

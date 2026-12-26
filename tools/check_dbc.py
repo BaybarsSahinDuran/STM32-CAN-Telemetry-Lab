@@ -149,6 +149,9 @@ class Checker:
             for signal in message.signals:
                 choices = {k: str(v) for k, v in (signal.choices or {}).items()}
                 where = f"{message.name}.{signal.name}"
+                if signal.name in RESERVED:
+                    self.expect(f"{where} range",
+                                (signal.minimum or 0, signal.maximum or 0), (0, 0))
                 if signal.name in self.enums:
                     values = self.enums[signal.name]
                     self.expect(f"{where} values", choices, values)

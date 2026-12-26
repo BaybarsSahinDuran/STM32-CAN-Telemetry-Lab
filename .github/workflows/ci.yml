@@ -129,7 +129,7 @@ jobs:
           key: cmsis-${{ runner.os }}-${{ hashFiles('cmake/stm32_cmsis.cmake') }}
 
       - name: Configure
-        run: cmake --preset firmware
+        run: cmake --preset firmware -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
       - name: Build all three images
         run: cmake --build --preset firmware
       - name: Upload the firmware

@@ -77,7 +77,7 @@ Injected faults act on the next frames of one ID:
 | Dropped frame | One lost frame or one burst is one counter fault |
 | Delayed frame | 30 ms: no fault. 95 ms: mailboxes overflow, ECU reports `TX_DROP` |
 | `0x200` not queued | The fault stays latched until a `0x200` gets a mailbox |
-| Gateway stall | 0.5 s: nothing lost. 1 s: 60 frames for 32 slots, exactly 28 dropped, timeout and counter faults |
+| Gateway stall | 0.5 s: nothing lost. 1 s: 60 frames for 32 slots, exactly 28 dropped, timeout and counter faults. On the board the watchdog, which the bench does not model, usually resets a loop that is blocked for 1 s |
 | Tick wrap | Both ticks pass 2³² ms in normal traffic, during a timeout and during the ECU TX pause |
 | Bench self-tests | Frame length, arbitration, mailbox limit, disconnect in the middle of a frame |
 

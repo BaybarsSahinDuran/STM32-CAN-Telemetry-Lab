@@ -83,7 +83,7 @@ CM_ SG_ 256 PowertrainCrc "CRC-8 SAE J1850 over bytes 0 to 6: polynomial 0x1D, i
 CM_ SG_ 257 EcuState "Values above 3 are invalid. FAULT is reserved and is not sent by the simulator.";
 CM_ SG_ 257 CanTxDrop "At least one ECU frame could not be queued since the previous 0x101.";
 CM_ SG_ 257 StatusFlagsReserved "Must be 0. The receiver rejects the frame as out of range if any bit is set.";
-CM_ SG_ 257 Uptime "Seconds since power-up, modulo 65536.";
+CM_ SG_ 257 Uptime "Seconds since the last reset, modulo 65536.";
 CM_ SG_ 257 StatusCounter "Rolling counter, modulo 256, increments by one for every 0x101 frame the sender builds, so a frame that could not be queued leaves a gap. Each message has its own counter.";
 CM_ SG_ 257 StatusCrc "CRC-8 SAE J1850 over bytes 0 to 6: polynomial 0x1D, initial value 0xFF, final XOR 0xFF, not reflected. Check value for 123456789 is 0x4B.";
 CM_ SG_ 512 FaultTimeout "No CRC-valid 0x100 within its reception timeout. All fault bits mean: active now, or raised since the previous 0x200.";

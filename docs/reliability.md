@@ -50,7 +50,10 @@ set together, so they are checked in this order:
 clears the other flags, so any flag next to `PORRSTF` came later and wins.
 
 The ROM bootloader's Go command does not reset the chip. The firmware then sees
-the flags of the reset that entered the bootloader.
+all flags since they were last cleared, and a crash record that is still pending.
+After flashing the F103 over UART, the first start can therefore report a crash of
+the **previous** firmware. This start method is only supported on the F103: the
+F407 clock setup expects a normal reset, which `flash_f407.ps1` performs.
 
 ## Crash record
 
@@ -73,7 +76,10 @@ The record and the private stack use the last 384 bytes of SRAM (`.noinit`):
   (F407) from `0x20000000`, so a record at the start of SRAM would be lost.
 - The main stack starts just below and grows down, away from the record.
 
-The record survives a reset, not a power cycle. It is reported once.
+The record survives a reset, not a power cycle. It is reported
+after one boot, and until the next reset `status` shows it again. The gateway sends
+it before it starts CAN and waits up to 200 ms for the UART, so a crash that
+returns at once cannot cut its own report.
 
 ### Gateway output
 
@@ -87,8 +93,7 @@ CRASH   run: arm-none-eabi-addr2line -pfiae gateway_logger_f407vg.elf 0x08001234
 ```
 
 This is an example with made-up addresses. Run the last line in the build folder
-of exactly the firmware that crashed. The second address is the caller. `status`
-repeats the `last_reset` line.
+of exactly the firmware that crashed. The second address is the caller.
 
 Boot output is 618 bytes, or 1388 bytes with the longest crash report. The UART
 ring holds 2048 bytes; the host test checks this.

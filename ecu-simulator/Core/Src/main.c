@@ -116,7 +116,8 @@ static bool show_reset_code(uint32_t now_ms, reset_cause_t cause)
         finished = true;
         return false;
     }
-    bsp_f103_led_set(!led_flash_group(now_ms, gaps));
+    /* Half a cycle late: starts lit, so even a fast crash loop is visible */
+    bsp_f103_led_set(!led_flash_group(now_ms + (LED_FLASH_CYCLE_MS / 2U), gaps));
     return true;
 }
 

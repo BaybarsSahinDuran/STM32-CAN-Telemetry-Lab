@@ -121,6 +121,30 @@ if(NOT BUILD_FIRMWARE)
             firmware/common
         )
 
+        # Prints frames of the real codec for tools/check_dbc.py (docs/can-database.md)
+        add_executable(codec_vectors tools/codec_vectors.c)
+        target_link_libraries(codec_vectors PRIVATE telemetry_shared telemetry_warnings)
+        if(NOT MSVC)
+            # An enumerator that is missing in the DBC cross-check must not go unnoticed
+            target_compile_options(codec_vectors PRIVATE -Werror=switch)
+        endif()
+
+        find_package(Python3 3.11 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            execute_process(
+                COMMAND "${Python3_EXECUTABLE}" -c "import cantools"
+                RESULT_VARIABLE CANTOOLS_IMPORT_RESULT
+                OUTPUT_QUIET ERROR_QUIET
+            )
+        endif()
+        if(Python3_Interpreter_FOUND AND CANTOOLS_IMPORT_RESULT EQUAL 0)
+            add_test(NAME dbc_matches_codec COMMAND
+                "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_dbc.py"
+                --vectors "$<TARGET_FILE:codec_vectors>"
+            )
+        else()
+            message(STATUS "Python with cantools not found: test dbc_matches_codec is skipped")
+        endif()
     endif()
 else()
     # -------------------------------------------------------------------------

@@ -32,6 +32,10 @@
 /* Longer than both GATEWAY_TIMEOUT_MS and GATEWAY_ECU_STATUS_TIMEOUT_MS */
 #define TIMEOUT_INJECT_PAUSE_MS   650U
 #define CLI_LINE_MAX              64U
+/* The longest reply, "status" with a crash report, is below this */
+#define CLI_REPLY_MAX             1280U
+/* The 1 KB boot report needs about 90 ms at 115200 baud */
+#define REPORT_FLUSH_TIMEOUT_MS   200U
 /* Lets the announcement leave the UART before a deliberate crash */
 #define CRASH_TEST_DELAY_MS       50U
 #define GATEWAY_ELF_NAME          "gateway_logger_f407vg.elf"
@@ -133,6 +137,23 @@ static void print_reset_cause(void)
     uart_dma_f407_puts("\r\n");
 }
 
+static void print_crash_report(void)
+{
+    if (g_boot_info->crash_valid) {
+        crash_record_print(&g_boot_info->crash, GATEWAY_ELF_NAME, uart_dma_f407_puts);
+    }
+}
+
+/* Waits until the text is out, in case the same crash follows at once */
+static void flush_uart(void)
+{
+    uint32_t start_ms = bsp_f407_millis();
+
+    while (uart_dma_f407_tx_free() < UART_DMA_TX_RING_SIZE &&
+           (uint32_t)(bsp_f407_millis() - start_ms) < REPORT_FLUSH_TIMEOUT_MS) {
+    }
+}
+
 static void print_status(void)
 {
     can_bus_health_t health;
@@ -144,6 +165,7 @@ static void print_status(void)
     }
     print_board_status();
     print_reset_cause();
+    print_crash_report();
 }
 
 static void print_banner(void)
@@ -379,6 +401,7 @@ static void handle_cli_command(const char *cmd, uint32_t now_ms)
 /*
  * At most one command per call: "normal" and "loopback" can block for 78 ms, so
  * a pasted list of them must not keep the main loop from refreshing the IWDG.
+ * Commands wait until the whole reply fits into the UART ring.
  */
 static void poll_uart_cli(uint32_t now_ms)
 {
@@ -386,7 +409,8 @@ static void poll_uart_cli(uint32_t now_ms)
     static size_t line_len;
     uint8_t ch;
 
-    while (uart_dma_f407_read_byte(&ch)) {
+    while (uart_dma_f407_tx_free() >= CLI_REPLY_MAX &&
+           uart_dma_f407_read_byte(&ch)) {
         if (ch == (uint8_t)'\r' || ch == (uint8_t)'\n') {
             if (line_len > 0U) {
                 line_buf[line_len] = '\0';
@@ -464,6 +488,13 @@ int main(void)
     bsp_f407_init();
     uart_dma_f407_init(bsp_f407_apb1_hz(), UART_CONSOLE_BAUDRATE);
 
+    /* Before anything that could crash again; the watchdog does not run yet */
+    print_reset_cause();
+    if (g_boot_info->crash_valid) {
+        print_crash_report();
+        flush_uart();
+    }
+
     /* Hold PA0 at power-on to boot directly into 1-board SILENT_LOOPBACK mode */
     boot_button_held = bsp_f407_button_pressed();
     can_st = start_can(boot_button_held ? CAN_OPERATING_SILENT_LOOPBACK
@@ -473,10 +504,6 @@ int main(void)
     /* 0.6 KB, 1.4 KB with a crash report (host-tested): must stay below the 2048-byte UART TX ring */
     print_banner();
     print_board_status();
-    print_reset_cause();
-    if (g_boot_info->crash_valid) {
-        crash_record_print(&g_boot_info->crash, GATEWAY_ELF_NAME, uart_dma_f407_puts);
-    }
     report_can_start(can_st);
     if (boot_button_held) {
         poll_user_button(bsp_f407_millis(), true);

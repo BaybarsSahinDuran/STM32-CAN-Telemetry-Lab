@@ -120,9 +120,14 @@ static uint32_t fake_millis(void)
 /* -------------------------------------------------------------------------- */
 
 static jmp_buf g_exit_main;
-static char g_uart[8192];
+static char g_uart[16384];
 static size_t g_uart_len;
 static const char *g_uart_rx = "";
+static size_t g_uart_sent;
+static bool g_uart_stuck;
+static uint32_t g_max_uart_pending;
+static size_t g_sent_at_can_start;
+static uint32_t g_can_start_ms;
 static uint32_t g_passes_left;
 static uint32_t g_boot_uart_len;
 static bool g_hse = true;
@@ -172,6 +177,21 @@ bool uart_dma_f407_read_byte(uint8_t *out_byte)
 
 uint32_t uart_dma_f407_tx_drops(void) { return UINT32_MAX; }
 
+/* The ring drains at 11 bytes per call; g_uart_stuck stops that */
+uint32_t uart_dma_f407_tx_free(void)
+{
+    uint32_t pending;
+
+    if (!g_uart_stuck && g_uart_sent < g_uart_len) {
+        g_uart_sent += 11U;
+    }
+    pending = (g_uart_sent < g_uart_len) ? (uint32_t)(g_uart_len - g_uart_sent) : 0U;
+    if (pending > g_max_uart_pending) {
+        g_max_uart_pending = pending;
+    }
+    return (pending < UART_DMA_TX_RING_SIZE) ? UART_DMA_TX_RING_SIZE - pending : 0U;
+}
+
 bxcan_status_t bxcan_init_500k(uint32_t apb1_clock_hz,
                                can_operating_mode_t mode,
                                bxcan_tick_fn tick_ms_fn)
@@ -179,6 +199,8 @@ bxcan_status_t bxcan_init_500k(uint32_t apb1_clock_hz,
     (void)apb1_clock_hz;
     (void)mode;
     (void)tick_ms_fn;
+    g_sent_at_can_start = g_uart_sent;
+    g_can_start_ms = g_now_ms;
     return g_can_result;
 }
 
@@ -250,6 +272,8 @@ static int run_gateway(uint32_t passes, const char *uart_rx)
     int reason;
 
     g_uart_len = 0U;
+    g_uart_sent = 0U;
+    g_max_uart_pending = 0U;
     g_uart[0] = '\0';
     g_boot_uart_len = 0U;
     g_can_running = false; /* Startup code clears .bss */
@@ -504,6 +528,14 @@ static void test_gateway_boot_output_fits_uart_ring(void)
     assert(strstr(g_uart, "timeout not confirmed") != NULL);
     assert(g_boot_uart_len < UART_TX_RING_BYTES);
 
+    /* The longest reply: this BUS line plus at most 100 characters of counters */
+    hw_reset(0x14000000U);
+    g_crash_record = record;
+    assert(run_gateway(3U, "status\r") == 1);
+    printf("gateway status reply, worst case: %u bytes\n",
+           (unsigned)(g_uart_len - g_boot_uart_len));
+    assert(g_uart_len - g_boot_uart_len + 100U <= CLI_REPLY_MAX);
+
     hw_reset(0x0E000000U);
     g_hse = true;
     g_can_result = BXCAN_OK;
@@ -511,6 +543,48 @@ static void test_gateway_boot_output_fits_uart_ring(void)
     printf("gateway boot output, normal power-on: %u bytes\n", (unsigned)g_boot_uart_len);
     assert(strstr(g_uart, "INFO    last_reset=POWER_ON") != NULL);
     assert(strstr(g_uart, "CRASH   ") == NULL);
+}
+
+/* A crash that comes back during CAN start must not cut its own report */
+static void test_gateway_sends_crash_report_before_can_start(void)
+{
+    const char *report_end;
+    uint32_t start_ms;
+
+    hw_reset(0x14000000U);
+    make_record(&g_crash_record, true);
+    g_can_result = BXCAN_OK;
+    assert(run_gateway(3U, "") == 1);
+    report_end = strstr(g_uart, "0x08004320 0x08001232\r\n");
+    assert(report_end != NULL);
+    assert(g_sent_at_can_start >= (size_t)(report_end - g_uart) + 23U);
+
+    /* A UART that never drains delays the start, but does not block it */
+    hw_reset(0x14000000U);
+    make_record(&g_crash_record, true);
+    g_uart_stuck = true;
+    start_ms = g_now_ms;
+    assert(run_gateway(3U, "") == 1);
+    assert(g_can_start_ms - start_ms >= 200U && g_can_start_ms - start_ms < 220U);
+    g_uart_stuck = false;
+}
+
+static void test_gateway_replies_never_overflow_the_uart(void)
+{
+    static const char PASTE[] =
+        "status\rstatus\rstatus\rstatus\rstatus\rstatus\rstatus\rstatus\r";
+    const char *line = g_uart;
+    uint32_t replies = 0U;
+
+    hw_reset(0x14000000U);
+    make_record(&g_crash_record, true);
+    assert(run_gateway(2000U, PASTE) == 1);
+    while ((line = strstr(line, "last_reset=CRASH")) != NULL) {
+        ++replies;
+        ++line;
+    }
+    assert(replies == 9U); /* Boot and eight commands */
+    assert(g_max_uart_pending < UART_DMA_TX_RING_SIZE);
 }
 
 static void test_gateway_main_loop_feeds_watchdog(void)
@@ -559,6 +633,8 @@ int main(void)
     test_watchdog_start_and_timeout();
     test_watchdog_start_with_stuck_update();
     test_gateway_boot_output_fits_uart_ring();
+    test_gateway_sends_crash_report_before_can_start();
+    test_gateway_replies_never_overflow_the_uart();
     test_gateway_main_loop_feeds_watchdog();
     test_gateway_runs_one_command_per_pass();
     test_gateway_reset_demo_needs_exact_words();

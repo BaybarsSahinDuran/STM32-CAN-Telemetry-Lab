@@ -5,10 +5,9 @@
 #include "byte_ringbuf.h"
 #include "stm32f4xx.h"
 
-#define UART_TX_RING_SIZE 2048U
 #define UART_RX_RING_SIZE 128U
 
-static uint8_t g_tx_storage[UART_TX_RING_SIZE];
+static uint8_t g_tx_storage[UART_DMA_TX_RING_SIZE];
 static uint8_t g_rx_storage[UART_RX_RING_SIZE];
 static byte_ringbuf_t g_tx_ring;
 static byte_ringbuf_t g_rx_ring;
@@ -59,7 +58,7 @@ static void start_next_dma_transfer_locked(void)
 
 void uart_dma_f407_init(uint32_t apb1_clock_hz, uint32_t baudrate)
 {
-    (void)byte_ringbuf_init(&g_tx_ring, g_tx_storage, UART_TX_RING_SIZE);
+    (void)byte_ringbuf_init(&g_tx_ring, g_tx_storage, UART_DMA_TX_RING_SIZE);
     (void)byte_ringbuf_init(&g_rx_ring, g_rx_storage, UART_RX_RING_SIZE);
     g_dma_active_len = 0U;
 
@@ -133,6 +132,11 @@ void uart_dma_f407_puts(const char *str)
 bool uart_dma_f407_read_byte(uint8_t *out_byte)
 {
     return byte_ringbuf_pop(&g_rx_ring, out_byte);
+}
+
+uint32_t uart_dma_f407_tx_free(void)
+{
+    return byte_ringbuf_free_space(&g_tx_ring);
 }
 
 uint32_t uart_dma_f407_tx_drops(void)

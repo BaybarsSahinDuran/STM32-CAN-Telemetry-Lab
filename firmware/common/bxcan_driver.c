@@ -132,6 +132,7 @@ static bxcan_status_t reset_and_start(const bxcan_timing_t *timing,
         return BXCAN_ERR_INIT_TIMEOUT;
     }
     can_ringbuf_flush(&g_rx_ring);
+    CAN1->RF0R = CAN_RF0R_FOVR0; /* An old overrun must not count in the new mode */
 
     /* Reset leaves the cell asleep; init needs SLEEP cleared along with INRQ */
     CAN1->MCR = (CAN1->MCR & ~CAN_MCR_SLEEP) | CAN_MCR_INRQ;
@@ -372,14 +373,14 @@ void bxcan_isr_rx0(uint32_t now_ms)
 
 void bxcan_isr_sce(void)
 {
-    uint32_t esr = CAN1->ESR;
-    bool is_boff = ((esr & CAN_ESR_BOFF) != 0U);
+    bool is_boff;
+
+    /* rc_w1. Cleared before ESR is read, so a later bus-off raises a new interrupt */
+    CAN1->MSR = CAN_MSR_ERRI;
+    is_boff = ((CAN1->ESR & CAN_ESR_BOFF) != 0U);
 
     if (is_boff && !g_prev_bus_off) {
         g_bus_off_events = g_bus_off_events + 1U;
     }
     g_prev_bus_off = is_boff;
-
-    /* Clear Error Interrupt flag in MSR (rc_w1) */
-    CAN1->MSR = CAN_MSR_ERRI;
 }

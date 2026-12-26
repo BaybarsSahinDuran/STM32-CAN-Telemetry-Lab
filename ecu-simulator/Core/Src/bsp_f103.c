@@ -30,6 +30,13 @@ static void quiesce_bootloader_state(void)
     __DSB();
 
     SysTick->CTRL = 0U;
+
+    /* Let the ROM's last ACK byte (95 us) leave before USART1 is reset */
+    if ((RCC->APB2ENR & RCC_APB2ENR_USART1EN) != 0U &&
+        (USART1->CR1 & USART_CR1_UE) != 0U) {
+        for (i = 0U; i < 10000U && (USART1->SR & USART_SR_TC) == 0U; ++i) {
+        }
+    }
     RCC->APB2RSTR |= (RCC_APB2RSTR_USART1RST | RCC_APB2RSTR_IOPARST);
     RCC->APB2RSTR &= ~(RCC_APB2RSTR_USART1RST | RCC_APB2RSTR_IOPARST);
     RCC->APB2ENR &= ~RCC_APB2ENR_USART1EN;

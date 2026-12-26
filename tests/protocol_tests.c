@@ -631,6 +631,32 @@ static void test_fault_latch_between_diagnostics(void)
            (GATEWAY_FAULT_TIMEOUT | GATEWAY_FAULT_STATUS_TIMEOUT));
 }
 
+/* The last frame before a lost ECU must not keep its fault in 0x200 forever */
+static void test_dead_stream_reports_only_the_timeout(void)
+{
+    const frame_kind_t kinds[] = {FRAME_BAD_CRC, FRAME_BAD_RANGE};
+    size_t i;
+
+    for (i = 0U; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        const uint8_t event = (kinds[i] == FRAME_BAD_CRC) ? GATEWAY_FAULT_CRC
+                                                          : GATEWAY_FAULT_RANGE;
+        gateway_monitor_t monitor;
+
+        gateway_monitor_init(&monitor, 0U);
+        send(&monitor, TELEMETRY_CAN_ID_POWERTRAIN, FRAME_GOOD, 0U, 20U);
+        send(&monitor, TELEMETRY_CAN_ID_POWERTRAIN, kinds[i], 1U, 40U);
+        assert(diag_flags(&monitor) == event);
+
+        gateway_monitor_ack_diagnostics(&monitor);
+        assert(diag_flags(&monitor) == GATEWAY_FAULT_NONE);
+
+        gateway_monitor_tick(&monitor, 100000U);
+        gateway_monitor_ack_diagnostics(&monitor);
+        assert(diag_flags(&monitor) ==
+               (GATEWAY_FAULT_TIMEOUT | GATEWAY_FAULT_STATUS_TIMEOUT));
+    }
+}
+
 static void test_absent_ecu_and_single_absent_message(void)
 {
     static const uint32_t STARTS[] = {0U, 5000U, 0xFFFFFFF0U};
@@ -744,6 +770,7 @@ int main(void)
     test_unverified_frame_count_saturates();
     test_interleaved_streams_are_independent();
     test_fault_latch_between_diagnostics();
+    test_dead_stream_reports_only_the_timeout();
     test_absent_ecu_and_single_absent_message();
     test_liveness_of_bad_frames();
     test_reset_diagnostics();

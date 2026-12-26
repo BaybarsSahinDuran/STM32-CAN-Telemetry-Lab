@@ -175,9 +175,15 @@ void gateway_monitor_build_diagnostics(const gateway_monitor_t *monitor,
                                        uint8_t rolling_counter,
                                        uint8_t frame[TELEMETRY_CAN_DLC])
 {
+    /*
+     * Frame faults (CRC, RANGE, COUNTER) are events and come from the latch only:
+     * their live bits stay set until the next frame, which may never arrive.
+     */
+    uint32_t active_timeouts = monitor->fault_flags &
+                               (GATEWAY_FAULT_TIMEOUT | GATEWAY_FAULT_STATUS_TIMEOUT);
     telemetry_gateway_diagnostics_t diag = {
         .active_fault_flags = (uint8_t)(
-            (monitor->fault_flags | monitor->latched_faults) &
+            (active_timeouts | monitor->latched_faults) &
             GATEWAY_DIAG_FAULT_FLAGS_MASK),
         .crc_error_count = monitor->crc_error_count,
         .range_error_count = monitor->range_error_count,

@@ -126,7 +126,7 @@ try {
     [byte[]]$cmdErase = @(0x43, 0xBC)
     $sp.Write($cmdErase, 0, 2)
     if ((Read-ByteStrict $sp "Erase-Cmd") -ne $ACK) {
-        throw "The bootloader refused the erase command. The chip is probably read- or write-protected, so a RESET will not help. Remove the protection first, for example with STM32CubeProgrammer (this erases the whole Flash)."
+        throw "The bootloader refused the erase command. The chip is probably read-protected, so a RESET will not help. Remove the protection first, for example with STM32CubeProgrammer (this erases the whole Flash)."
     }
     [byte[]]$globalErase = @(0xFF, 0x00)
     $sp.Write($globalErase, 0, 2)
@@ -172,7 +172,7 @@ try {
         for ($i = 0; $i -lt $alignedLen; $i++) {
             $got = Read-ByteStrict $sp "Read-Verify-Data"
             if ($got -ne $packet[$i + 1]) {
-                throw ("Verification mismatch at 0x{0:X8}" -f ($baseAddr + $offset + $i))
+                throw ("Verification mismatch at 0x{0:X8}. If it is always the same address, the Flash may be write-protected." -f ($baseAddr + $offset + $i))
             }
         }
 

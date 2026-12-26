@@ -125,7 +125,9 @@ try {
     # Global mass erase: 0x43 0xBC followed by 0xFF 0x00
     [byte[]]$cmdErase = @(0x43, 0xBC)
     $sp.Write($cmdErase, 0, 2)
-    Expect-Ack $sp "Erase-Cmd"
+    if ((Read-ByteStrict $sp "Erase-Cmd") -ne $ACK) {
+        throw "The bootloader refused the erase command. The chip is probably read- or write-protected, so a RESET will not help. Remove the protection first, for example with STM32CubeProgrammer (this erases the whole Flash)."
+    }
     [byte[]]$globalErase = @(0xFF, 0x00)
     $sp.Write($globalErase, 0, 2)
     $sp.ReadTimeout = 10000
@@ -181,8 +183,13 @@ try {
     [byte[]]$cmdGo = @(0x21, 0xDE)
     $sp.Write($cmdGo, 0, 2)
     Expect-Ack $sp "Go-Cmd"
-    Send-Address $sp $baseAddr
-    Write-Host "Done! The ECU firmware was started by the bootloader." -ForegroundColor Green
+    try {
+        Send-Address $sp $baseAddr
+        Write-Host "Done! The ECU firmware was started by the bootloader." -ForegroundColor Green
+    } catch {
+        # Flash is already verified: a lost last ACK is not a failed flash
+        Write-Host "Flash is verified, but the bootloader did not confirm the start." -ForegroundColor Yellow
+    }
     Write-Host "Now set the BOOT0 jumper back to 0 (GND) and press RESET, so the ECU boots from Flash from now on." -ForegroundColor Yellow
 } finally {
     if ($sp.IsOpen) { $sp.Close() }

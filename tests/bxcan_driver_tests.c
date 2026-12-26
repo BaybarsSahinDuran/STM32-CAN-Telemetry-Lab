@@ -54,6 +54,20 @@ static bool g_init_stuck;       /* INRQ is never acknowledged */
 static uint32_t g_resets;
 static bool g_irq_on_during_reset;
 static uint32_t g_btr_locked_writes;
+static uint32_t g_filter_locked_writes;
+
+/* Filter registers as the hardware holds them; writes need FMR.FINIT */
+typedef struct {
+    uint32_t fm1r;
+    uint32_t fs1r;
+    uint32_t ffa1r;
+    CAN_FilterRegister_TypeDef banks[28];
+} hw_filters_t;
+static hw_filters_t g_filters;
+
+static hw_frame_t g_sent[3];         /* Mailbox contents when TXRQ was set */
+static uint32_t g_overrun_countdown; /* Steps until a FIFO overrun, 0 = none */
+static bool g_bus_off_at_clear;      /* Bus-off right when ERRI is cleared */
 
 static bool g_irq_enabled[IRQ_COUNT];
 static uint32_t g_irq_priority[IRQ_COUNT];
@@ -73,6 +87,30 @@ void NVIC_DisableIRQ(IRQn_Type irq)
     g_irq_enabled[irq] = false;
 }
 
+static void hw_step_filters(void)
+{
+    hw_filters_t now;
+
+    memset(&now, 0, sizeof(now));
+    now.fm1r = g_can.FM1R;
+    now.fs1r = g_can.FS1R;
+    now.ffa1r = g_can.FFA1R;
+    memcpy(now.banks, (const void *)g_can.sFilterRegister, sizeof(now.banks));
+
+    if (memcmp(&now, &g_filters, sizeof(now)) == 0) {
+        return;
+    }
+    if ((g_can.FMR & CAN_FMR_FINIT) != 0U) {
+        g_filters = now;
+        return;
+    }
+    ++g_filter_locked_writes;
+    g_can.FM1R = g_filters.fm1r;
+    g_can.FS1R = g_filters.fs1r;
+    g_can.FFA1R = g_filters.ffa1r;
+    memcpy((void *)g_can.sFilterRegister, g_filters.banks, sizeof(g_filters.banks));
+}
+
 static void hw_present_fifo(void)
 {
     if (g_fifo_count > 0U) {
@@ -80,6 +118,12 @@ static void hw_present_fifo(void)
         g_can.sFIFOMailBox[0].RDTR = g_fifo[0].rdtr;
         g_can.sFIFOMailBox[0].RDLR = g_fifo[0].rdlr;
         g_can.sFIFOMailBox[0].RDHR = g_fifo[0].rdhr;
+    } else {
+        /* Makes a read after the release visible */
+        g_can.sFIFOMailBox[0].RIR = 0xDEADBEE8UL;
+        g_can.sFIFOMailBox[0].RDTR = 0xDEADBEEFUL;
+        g_can.sFIFOMailBox[0].RDLR = 0xDEADBEEFUL;
+        g_can.sFIFOMailBox[0].RDHR = 0xDEADBEEFUL;
     }
     g_rf0r = (g_rf0r & ~CAN_RF0R_FMP0) | g_fifo_count;
     g_can.RF0R = g_rf0r;
@@ -130,6 +174,12 @@ static void hw_step_tx(void)
             g_can.sTxMailBox[i].TIR &= ~CAN_TI0R_TXRQ;
         }
         if ((g_can.sTxMailBox[i].TIR & CAN_TI0R_TXRQ) != 0U) {
+            if ((g_tsr & g_tme[i]) != 0U) {
+                g_sent[i].rir = g_can.sTxMailBox[i].TIR;
+                g_sent[i].rdtr = g_can.sTxMailBox[i].TDTR;
+                g_sent[i].rdlr = g_can.sTxMailBox[i].TDLR;
+                g_sent[i].rdhr = g_can.sTxMailBox[i].TDHR;
+            }
             g_tsr &= ~g_tme[i];
         } else {
             g_tsr |= g_tme[i];
@@ -147,6 +197,10 @@ static void hw_step(void)
     }
 
     if (g_can.MSR != g_msr) {
+        if ((g_can.MSR & CAN_MSR_ERRI) != 0U && g_bus_off_at_clear) {
+            g_can.ESR |= CAN_ESR_BOFF;
+            g_bus_off_at_clear = false;
+        }
         g_msr &= ~(g_can.MSR & CAN_MSR_ERRI); /* rc_w1 */
     }
     if (g_can.BTR != g_btr) {
@@ -166,7 +220,12 @@ static void hw_step(void)
         }
         hw_present_fifo();
     }
+    if (g_overrun_countdown > 0U && --g_overrun_countdown == 0U) {
+        g_rf0r |= CAN_RF0R_FOVR0;
+        g_can.RF0R = g_rf0r;
+    }
 
+    hw_step_filters();
     hw_step_tx();
     if ((g_can.MCR & CAN_MCR_RESET) != 0U) {
         hw_step_reset();
@@ -198,11 +257,12 @@ static void hw_power_on(void)
     /* SAMP and RX keep MSR distinguishable from any value the driver writes */
     g_msr = CAN_MSR_SLAK | CAN_MSR_SAMP | CAN_MSR_RX;
     g_tsr = TSR_RESET_VALUE;
-    g_rf0r = 0U;
+    g_rf0r = 0x80000000UL; /* Reserved bit, for the same reason */
     g_btr = BTR_RESET_VALUE;
     g_can.MCR = MCR_RESET_VALUE;
     g_can.MSR = g_msr;
     g_can.TSR = g_tsr;
+    g_can.RF0R = g_rf0r;
     g_can.BTR = g_btr;
     g_can.FMR = FMR_RESET_VALUE;
 
@@ -214,6 +274,11 @@ static void hw_power_on(void)
     g_resets = 0U;
     g_irq_on_during_reset = false;
     g_btr_locked_writes = 0U;
+    g_filter_locked_writes = 0U;
+    memset(&g_filters, 0, sizeof(g_filters));
+    memset(g_sent, 0, sizeof(g_sent));
+    g_overrun_countdown = 0U;
+    g_bus_off_at_clear = false;
     g_steps = 0U;
     g_now_ms = 0xFFFFFFF0UL; /* The tick wraps during the first handshakes */
 }
@@ -480,6 +545,7 @@ static void test_set_mode_flushes_rx_and_keeps_counters(void)
     assert(g_can.FA1R == 1U);
     assert(g_can.sFilterRegister[0].FR1 == 0x20000000UL);
     assert(g_can.sFilterRegister[0].FR2 == 0xFFC00006UL);
+    assert(g_filter_locked_writes == 0U);
     hw_receive(0x101UL << 21U, 8U, 0x77U, 0U);
     bxcan_isr_rx0(9U);
     assert(bxcan_receive(&frame));
@@ -495,6 +561,7 @@ static void test_set_mode_flushes_rx_and_keeps_counters(void)
 static void test_filter_encoding(void)
 {
     start_normal();
+    assert((g_can.FMR & CAN_FMR_FINIT) != 0U); /* Reset value */
     g_can.FM1R = 0xFFFFFFFFUL;
     g_can.FFA1R = 0xFFFFFFFFUL;
 
@@ -512,6 +579,7 @@ static void test_filter_encoding(void)
     assert(g_can.sFilterRegister[13].FR1 == 0xFFE00000UL);
     assert(g_can.sFilterRegister[13].FR2 == 0x00000006UL);
     assert(g_can.FA1R == 0x2008UL);
+    assert(g_filter_locked_writes == 0U);
 
     assert(bxcan_configure_filter_std_mask(14U, 0U, 0U) == BXCAN_ERR_INVALID_ARG);
     assert(g_can.FA1R == 0x2008UL);
@@ -527,6 +595,9 @@ static void test_transmit_mailboxes(void)
     assert(g_can.sTxMailBox[0].TDTR == 8U);
     assert(g_can.sTxMailBox[0].TDLR == 0x44332211UL);
     assert(g_can.sTxMailBox[0].TDHR == 0x88776655UL);
+    (void)CAN1->TSR;
+    assert(g_sent[0].rdtr == 8U); /* All data was in place before TXRQ */
+    assert(g_sent[0].rdlr == 0x44332211UL && g_sent[0].rdhr == 0x88776655UL);
 
     /* Short frames are zero-padded; the ID is masked to 11 bits */
     assert(bxcan_transmit_std(0xFFFFU, data, 3U) == BXCAN_OK);
@@ -572,6 +643,44 @@ static void test_receive_unpacking(void)
     assert(!bxcan_receive(&frame));
 }
 
+static void test_receive_several_queued_frames(void)
+{
+    can_frame_t frame;
+    uint32_t i;
+
+    start_normal();
+    for (i = 0U; i < HW_FIFO_DEPTH; ++i) {
+        hw_receive((0x100UL + i) << 21U, 8U, 0xA0UL + i, 0xB0UL + i);
+    }
+    bxcan_isr_rx0(1U);
+    for (i = 0U; i < HW_FIFO_DEPTH; ++i) {
+        assert(bxcan_receive(&frame));
+        assert(frame.std_id == 0x100U + i);
+        assert(frame.data[0] == 0xA0U + i && frame.data[4] == 0xB0U + i);
+    }
+    assert(!bxcan_receive(&frame));
+}
+
+static void test_fifo_overrun_is_counted_once(void)
+{
+    /* Raised while the interrupt handler unloads a frame */
+    start_normal();
+    hw_receive(0x100UL << 21U, 8U, 0U, 0U);
+    g_overrun_countdown = 4U;
+    bxcan_isr_rx0(0U);
+    assert(g_overrun_countdown == 0U);
+    bxcan_isr_rx0(0U);
+    bxcan_isr_rx0(0U);
+    assert(read_health().rx_fifo_overruns == 1U);
+
+    /* Left over from the old mode: must not count in the new one */
+    g_rf0r |= CAN_RF0R_FOVR0;
+    g_can.RF0R = g_rf0r;
+    assert(bxcan_set_mode(APB1_HZ, CAN_OPERATING_LOOPBACK, fake_tick) == BXCAN_OK);
+    bxcan_isr_rx0(0U);
+    assert(read_health().rx_fifo_overruns == 1U);
+}
+
 static void test_health_decoding(void)
 {
     can_bus_health_t health;
@@ -607,6 +716,15 @@ static void raise_sce(uint32_t esr)
     g_can.MSR = g_msr;
     bxcan_isr_sce();
     assert((CAN1->MSR & CAN_MSR_ERRI) == 0U);
+}
+
+static void test_bus_off_during_error_interrupt(void)
+{
+    start_normal();
+    g_bus_off_at_clear = true;
+    raise_sce(CAN_ESR_EPVF);
+    assert(read_health().bus_off);
+    assert(read_health().bus_off_events == 1U);
 }
 
 static void test_bus_off_events(void)
@@ -647,7 +765,10 @@ static const test_case_t g_tests[] = {
     {"filter_encoding", test_filter_encoding},
     {"transmit_mailboxes", test_transmit_mailboxes},
     {"receive_unpacking", test_receive_unpacking},
+    {"receive_several_queued_frames", test_receive_several_queued_frames},
+    {"fifo_overrun_is_counted_once", test_fifo_overrun_is_counted_once},
     {"health_decoding", test_health_decoding},
+    {"bus_off_during_error_interrupt", test_bus_off_during_error_interrupt},
     {"bus_off_events", test_bus_off_events},
 };
 

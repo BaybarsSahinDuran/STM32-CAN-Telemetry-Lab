@@ -133,3 +133,7 @@ tools/              Bench demo, DBC cross-check and firmware size check
 .github/workflows/  CI (host tests, sanitizers, DBC, firmware) and tagged releases
 docs/               Wiring, bring-up, reliability, virtual bench, CAN database and CI guides
 ```
+
+## License
+
+[MIT](LICENSE). The CMSIS files that CMake downloads for the firmware build keep their own licenses.

@@ -1,13 +1,23 @@
 /* Linker script for STM32F103C8 (Medium-Density: 64 KB Flash, 20 KB SRAM) */
 ENTRY(Reset_Handler)
 
+/*
+ * The last 384 bytes of SRAM hold the fault stack and the crash record. Startup
+ * code clears only .bss, the ROM bootloader uses only the start of SRAM (AN2606:
+ * 512 bytes from 0x20000000), and the main stack grows away from here.
+ */
+_Noinit_Size      = 0x180;
+_Fault_Stack_Size = 0x100;
+
+_sram_start = ORIGIN(RAM);
 _estack = ORIGIN(RAM) + LENGTH(RAM);
 _Min_Heap_Size  = 0x0000;
 _Min_Stack_Size = 0x0800;
 
 MEMORY
 {
-  RAM   (rw) : ORIGIN = 0x20000000, LENGTH = 20K
+  RAM   (rw) : ORIGIN = 0x20000000, LENGTH = 20K - _Noinit_Size
+  NOINIT (rw) : ORIGIN = 0x20000000 + 20K - _Noinit_Size, LENGTH = _Noinit_Size
   FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 64K
 }
 
@@ -121,6 +131,15 @@ SECTIONS
     . = . + _Min_Stack_Size;
     . = ALIGN(8);
   } >RAM
+
+  .noinit (NOLOAD) :
+  {
+    . = ALIGN(8);
+    . = . + _Fault_Stack_Size;
+    _fault_stack_top = .;
+    KEEP(*(.noinit*))
+    . = ALIGN(4);
+  } >NOINIT
 
   .ARM.attributes 0 : { *(.ARM.attributes) }
 }

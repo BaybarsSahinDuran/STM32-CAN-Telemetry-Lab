@@ -20,6 +20,7 @@
 #include "bsp_f407.h"
 #include "bxcan_driver.h"
 #include "gateway_logger.h"
+#include "system_guard.h"
 #include "telemetry_protocol.h"
 #include "uart_dma_f407.h"
 
@@ -31,6 +32,9 @@
 /* Longer than both GATEWAY_TIMEOUT_MS and GATEWAY_ECU_STATUS_TIMEOUT_MS */
 #define TIMEOUT_INJECT_PAUSE_MS   650U
 #define CLI_LINE_MAX              64U
+/* Lets the announcement leave the UART before a deliberate crash */
+#define CRASH_TEST_DELAY_MS       50U
+#define GATEWAY_ELF_NAME          "gateway_logger_f407vg.elf"
 
 typedef enum {
     INJECT_NONE = 0,
@@ -49,6 +53,7 @@ typedef struct {
 } one_shot_t;
 
 static gateway_logger_t g_logger;
+static const system_guard_boot_t *g_boot_info;
 static can_operating_mode_t g_can_mode = CAN_OPERATING_NORMAL;
 static bool g_can_running;       /* bxCAN is configured in g_can_mode */
 static bool g_can_sync_pending;  /* Report once when the bus is finally idle */
@@ -115,6 +120,19 @@ static void print_board_status(void)
     uart_dma_f407_puts(" bytes\r\n");
 }
 
+static void print_reset_cause(void)
+{
+    bool abnormal = g_boot_info->cause == RESET_CAUSE_CRASH ||
+                    g_boot_info->cause == RESET_CAUSE_WATCHDOG ||
+                    g_boot_info->cause == RESET_CAUSE_BROWNOUT;
+
+    uart_dma_f407_puts(abnormal ? "WARN    last_reset=" : "INFO    last_reset=");
+    uart_dma_f407_puts(reset_cause_name(g_boot_info->cause));
+    uart_dma_f407_puts(" rcc_csr=");
+    crash_print_hex32(uart_dma_f407_puts, g_boot_info->reset_flags);
+    uart_dma_f407_puts("\r\n");
+}
+
 static void print_status(void)
 {
     can_bus_health_t health;
@@ -125,6 +143,7 @@ static void print_status(void)
         uart_dma_f407_puts("FAULT   can: not running, type 'normal' or 'loopback' to retry\r\n");
     }
     print_board_status();
+    print_reset_cause();
 }
 
 static void print_banner(void)
@@ -136,6 +155,7 @@ static void print_banner(void)
         " Commands: help | status | loopback | normal | clear\r\n"
         " Loopback: inject crc | inject range | inject skip\r\n"
         "           inject battery | inject timeout\r\n"
+        " Reset demo: crash test | hang test\r\n"
         "============================================================\r\n");
 }
 
@@ -300,6 +320,17 @@ static void run_loopback_synthetic_ecu(uint32_t now_ms)
     }
 }
 
+static void run_crash_test(void)
+{
+    uint32_t start_ms = bsp_f407_millis();
+
+    uart_dma_f407_puts("INFO    crash test: reading an invalid address, "
+                       "the crash report follows after the reset\r\n");
+    while ((uint32_t)(bsp_f407_millis() - start_ms) < CRASH_TEST_DELAY_MS) {
+    }
+    system_guard_crash_test();
+}
+
 static void handle_cli_command(const char *cmd, uint32_t now_ms)
 {
     if (cmd[0] == '\0') {
@@ -309,7 +340,8 @@ static void handle_cli_command(const char *cmd, uint32_t now_ms)
     if (strcmp(cmd, "help") == 0) {
         uart_dma_f407_puts(
             "CMD     status | loopback | normal | clear | in loopback: "
-            "inject crc | inject range | inject skip | inject battery | inject timeout\r\n");
+            "inject crc | inject range | inject skip | inject battery | inject timeout"
+            " | reset demo: crash test | hang test\r\n");
     } else if (strcmp(cmd, "status") == 0) {
         print_status();
     } else if (strcmp(cmd, "loopback") == 0) {
@@ -333,11 +365,21 @@ static void handle_cli_command(const char *cmd, uint32_t now_ms)
         queue_fault(INJECT_BATTERY_RANGE, "INJECT  queued battery range fault (5.10 V)\r\n");
     } else if (strcmp(cmd, "inject timeout") == 0) {
         inject_timeout(now_ms);
+    } else if (strcmp(cmd, "crash test") == 0) {
+        run_crash_test();
+    } else if (strcmp(cmd, "hang test") == 0) {
+        uart_dma_f407_puts("INFO    hang test: main loop stopped, "
+                           "the watchdog resets the board within 1.4 s\r\n");
+        system_guard_hang_test();
     } else {
         uart_dma_f407_puts("INFO    unknown command (type 'help')\r\n");
     }
 }
 
+/*
+ * At most one command per call: "normal" and "loopback" can block for 78 ms, so
+ * a pasted list of them must not keep the main loop from refreshing the IWDG.
+ */
 static void poll_uart_cli(uint32_t now_ms)
 {
     static char line_buf[CLI_LINE_MAX];
@@ -348,8 +390,9 @@ static void poll_uart_cli(uint32_t now_ms)
         if (ch == (uint8_t)'\r' || ch == (uint8_t)'\n') {
             if (line_len > 0U) {
                 line_buf[line_len] = '\0';
-                handle_cli_command(line_buf, now_ms);
                 line_len = 0U;
+                handle_cli_command(line_buf, now_ms);
+                return;
             }
         } else if (ch >= 0x20U && ch < 0x7FU) {
             if (line_len < (CLI_LINE_MAX - 1U)) {
@@ -417,6 +460,7 @@ int main(void)
     bool boot_button_held;
     bxcan_status_t can_st;
 
+    g_boot_info = system_guard_boot();
     bsp_f407_init();
     uart_dma_f407_init(bsp_f407_apb1_hz(), UART_CONSOLE_BAUDRATE);
 
@@ -426,12 +470,21 @@ int main(void)
                                         : CAN_OPERATING_NORMAL);
     gateway_logger_init(&g_logger, uart_sink_adapter, NULL, bsp_f407_millis());
 
-    /* About 0.8 KB in total: must stay below the 2048-byte UART TX ring */
+    /* 0.6 KB, 1.4 KB with a crash report (host-tested): must stay below the 2048-byte UART TX ring */
     print_banner();
     print_board_status();
+    print_reset_cause();
+    if (g_boot_info->crash_valid) {
+        crash_record_print(&g_boot_info->crash, GATEWAY_ELF_NAME, uart_dma_f407_puts);
+    }
     report_can_start(can_st);
     if (boot_button_held) {
         poll_user_button(bsp_f407_millis(), true);
+    }
+
+    /* Last, because the boot steps above may block (crystal, CAN handshake) */
+    if (!system_guard_start(bsp_f407_millis)) {
+        uart_dma_f407_puts("WARN    watchdog: timeout not confirmed by the hardware\r\n");
     }
 
     for (;;) {
@@ -517,5 +570,8 @@ int main(void)
         /* 5. Poll PA0 button and non-blocking FTDI232 UART CLI */
         poll_user_button(now_ms, false);
         poll_uart_cli(now_ms);
+
+        /* 6. The only watchdog refresh: a full pass, and the tick is alive */
+        system_guard_refresh(bsp_f407_millis());
     }
 }

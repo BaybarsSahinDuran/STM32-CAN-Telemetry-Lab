@@ -86,6 +86,16 @@ if(NOT BUILD_FIRMWARE)
             tests/fakes
             firmware/common
         )
+
+        # Reliability layer and gateway main(), both included by the test, against tests/fakes/guard/stm32f4xx.h
+        add_host_unit_test(system_guard_tests   tests/system_guard_tests.c   gateway_logger)
+        target_sources(system_guard_tests PRIVATE firmware/common/crash_record.c)
+        target_compile_definitions(system_guard_tests PRIVATE STM32F407xx)
+        target_include_directories(system_guard_tests PRIVATE
+            tests/fakes/guard
+            firmware/common
+        )
+
     endif()
 else()
     # -------------------------------------------------------------------------
@@ -118,6 +128,8 @@ else()
     add_executable(gateway_logger_f407vg.elf
         ${TELEMETRY_SHARED_SOURCES}
         firmware/common/bxcan_driver.c
+        firmware/common/crash_record.c
+        firmware/common/system_guard.c
         firmware/common/syscalls.c
         gateway-logger/Core/Src/bsp_f407.c
         gateway-logger/Core/Src/uart_dma_f407.c
@@ -168,6 +180,8 @@ else()
             shared/telemetry_protocol.c
             shared/can_ringbuf.c
             firmware/common/bxcan_driver.c
+            firmware/common/crash_record.c
+            firmware/common/system_guard.c
             firmware/common/syscalls.c
             ecu-simulator/Core/Src/bsp_f103.c
             ecu-simulator/Core/Src/ecu_simulator.c

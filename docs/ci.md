@@ -6,7 +6,7 @@
 | --- | --- |
 | Host tests | Builds with warnings as errors and runs CTest: Ubuntu GCC, Ubuntu Clang, Ubuntu Clang with AddressSanitizer and UBSan, Windows MinGW GCC |
 | DBC matches C codec | Runs the check in [can-database.md](can-database.md) |
-| Firmware | Builds the three images with ARM GNU 12.2.MPACBTI-Rel1, uploads `.elf`, `.bin`, `.hex` and `.map` as the artifact `firmware`, then checks the size budget |
+| Firmware | Builds the three images with ARM GNU 12.2.MPACBTI-Rel1 and warnings as errors, uploads `.elf`, `.bin`, `.hex` and `.map` as the artifact `firmware`, then checks the size budget |
 
 - A newer push to the same branch cancels the older run.
 - A branch with an open pull request runs twice: once for the branch and once for the merge result.

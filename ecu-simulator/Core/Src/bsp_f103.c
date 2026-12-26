@@ -4,15 +4,66 @@
 #include "stm32f1xx.h"
 
 #define F103_HSE_STARTUP_CYCLES 200000UL
+#define F103_PULLUP_SETTLE_MS   1U
+
+#ifndef F103_VTOR_OFFSET
+#define F103_VTOR_OFFSET 0UL
+#endif
 
 static volatile uint32_t g_tick_ms;
 static uint32_t g_apb1_hz = 36000000UL;
 static bool g_hse_active;
 
+/*
+ * The ROM UART bootloader's Go command jumps here without a reset, leaving
+ * SysTick, USART1, PA9/PA10 and the Flash controller as it last used them.
+ * Interrupts stay masked until bsp_f103_init() has finished.
+ */
+static void quiesce_bootloader_state(void)
+{
+    uint32_t i;
+
+    __disable_irq();
+
+    /* BOOT0 = 1 aliases address 0 to system memory, so VTOR must name Flash */
+    SCB->VTOR = FLASH_BASE | ((uint32_t)F103_VTOR_OFFSET & 0x1FFFFE00UL);
+    __DSB();
+
+    SysTick->CTRL = 0U;
+    RCC->APB2RSTR |= (RCC_APB2RSTR_USART1RST | RCC_APB2RSTR_IOPARST);
+    RCC->APB2RSTR &= ~(RCC_APB2RSTR_USART1RST | RCC_APB2RSTR_IOPARST);
+    RCC->APB2ENR &= ~RCC_APB2ENR_USART1EN;
+    FLASH->CR |= FLASH_CR_LOCK;
+
+    for (i = 0U; i < 2U; ++i) {
+        NVIC->ICER[i] = 0xFFFFFFFFUL;
+        NVIC->ICPR[i] = 0xFFFFFFFFUL;
+    }
+    SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk;
+}
+
+/* PLL factors, prescalers and the prefetch buffer may only change on HSI */
+static void switch_to_hsi(void)
+{
+    RCC->CR |= RCC_CR_HSION;
+    while ((RCC->CR & RCC_CR_HSIRDY) == 0U) {
+    }
+
+    RCC->CFGR = (RCC->CFGR & ~RCC_CFGR_SW) | RCC_CFGR_SW_HSI;
+    while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_HSI) {
+    }
+
+    RCC->CR &= ~RCC_CR_PLLON;
+    while ((RCC->CR & RCC_CR_PLLRDY) != 0U) {
+    }
+}
+
 static void configure_clock_f103(void)
 {
     uint32_t timeout = F103_HSE_STARTUP_CYCLES;
     bool use_hse = false;
+
+    switch_to_hsi();
 
     RCC->CR |= RCC_CR_HSEON;
     while (((RCC->CR & RCC_CR_HSERDY) == 0U) && (timeout > 0U)) {
@@ -23,13 +74,7 @@ static void configure_clock_f103(void)
         use_hse = true;
     } else {
         RCC->CR &= ~RCC_CR_HSEON;
-        RCC->CR |= RCC_CR_HSION;
-        while ((RCC->CR & RCC_CR_HSIRDY) == 0U) {
-        }
     }
-
-    /* 2 Wait States + Prefetch buffer enabled for 64..72 MHz */
-    FLASH->ACR = (FLASH_ACR_PRFTBE | FLASH_ACR_LATENCY_2);
 
     /* HCLK = SYSCLK / 1, APB2 = HCLK / 1, APB1 = HCLK / 2 (max 36 MHz) */
     RCC->CFGR &= ~(RCC_CFGR_HPRE |
@@ -41,6 +86,9 @@ static void configure_clock_f103(void)
     RCC->CFGR |= (RCC_CFGR_HPRE_DIV1 |
                   RCC_CFGR_PPRE2_DIV1 |
                   RCC_CFGR_PPRE1_DIV2);
+
+    /* 2 Wait States + Prefetch, set at 8 MHz with HCLK undivided (RM0008) */
+    FLASH->ACR = (FLASH_ACR_PRFTBE | FLASH_ACR_LATENCY_2);
 
     if (use_hse) {
         /* 8 MHz HSE * 9 = 72 MHz SYSCLK, 36 MHz APB1 */
@@ -80,6 +128,9 @@ static void configure_gpio_f103(void)
                  AFIO_MAPR_CAN_REMAP_REMAP2 |
                  AFIO_MAPR_SWJ_CFG_JTAGDISABLE;
 
+    /* ODR selects pull-up vs pull-down: set it first so no pin is pulled low */
+    GPIOB->BSRR = (GPIO_BSRR_BS8 | GPIO_BSRR_BS12 | GPIO_BSRR_BS13);
+
     /*
      * GPIOB CRH (pins 8..15):
      *   PB8  (CAN_RX) : Input with pull-up (CNF=10, MODE=00 -> 0x8, ODR8=1)
@@ -95,18 +146,15 @@ static void configure_gpio_f103(void)
                    (0xBUL << 4U) |
                    (0x8UL << 16U) |
                    (0x8UL << 20U));
-    GPIOB->BSRR = (GPIO_BSRR_BS8 | GPIO_BSRR_BS12 | GPIO_BSRR_BS13);
 
     /* PC13 active-low user LED: Output Push-Pull 2 MHz (0x2), initially OFF (HIGH) */
-    GPIOC->CRH = (GPIOC->CRH & ~(0xFUL << 20U)) | (0x2UL << 20U);
     GPIOC->BSRR = GPIO_BSRR_BS13;
+    GPIOC->CRH = (GPIOC->CRH & ~(0xFUL << 20U)) | (0x2UL << 20U);
 }
 
 void bsp_f103_init(void)
 {
-#ifdef F103_VTOR_OFFSET
-    SCB->VTOR = FLASH_BASE | ((uint32_t)F103_VTOR_OFFSET & 0x1FFFFE00UL);
-#endif
+    quiesce_bootloader_state();
 
     NVIC_SetPriorityGrouping(3U);
     configure_clock_f103();
@@ -115,6 +163,11 @@ void bsp_f103_init(void)
     g_tick_ms = 0U;
     (void)SysTick_Config(SystemCoreClock / 1000UL);
     NVIC_SetPriority(SysTick_IRQn, 1U);
+    __enable_irq();
+
+    /* The first tick may be partial, so wait one more than the settle time */
+    while (g_tick_ms <= F103_PULLUP_SETTLE_MS) {
+    }
 }
 
 uint32_t bsp_f103_millis(void)

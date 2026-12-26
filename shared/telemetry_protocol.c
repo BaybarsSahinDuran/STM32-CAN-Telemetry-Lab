@@ -13,7 +13,7 @@ uint8_t telemetry_crc8(const uint8_t *data, uint8_t length)
                                 : (uint8_t)(crc << 1U);
         }
     }
-    return crc;
+    return (uint8_t)(crc ^ 0xFFU);
 }
 
 void telemetry_encode_powertrain(const telemetry_powertrain_t *telemetry,

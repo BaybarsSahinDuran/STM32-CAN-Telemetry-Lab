@@ -6,12 +6,14 @@
 
 /*
  * Initializes STM32F103 (Low-Density C6 or Medium-Density C8):
+ *   - Clean start after reset or after the ROM UART bootloader's Go command
  *   - 72 MHz PLL from 8 MHz HSE (automatic 64 MHz HSI-PLL fallback)
  *   - 1 ms SysTick timer
  *   - CAN1 remapped to PB8 (CAN_RX, internal pull-up) / PB9 (CAN_TX, AF PP)
  *     leaving PA11/PA12 completely free for the BluePill Micro-USB connector
  *   - PC13 active-low onboard status LED
  *   - PB12 (fault-injection trigger to GND) & PB13 (loopback jumper to GND)
+ * Returns after the input pull-ups have settled (about 2 ms).
  */
 void bsp_f103_init(void);
 

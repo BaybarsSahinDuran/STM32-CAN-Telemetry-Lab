@@ -77,6 +77,15 @@ if(NOT BUILD_FIRMWARE)
             ecu-simulator/Core/Inc
             firmware/common
         )
+
+        # Real bxCAN driver against a fake register block (tests/fakes/stm32f4xx.h)
+        add_host_unit_test(bxcan_driver_tests   tests/bxcan_driver_tests.c   telemetry_shared)
+        target_sources(bxcan_driver_tests PRIVATE firmware/common/bxcan_driver.c)
+        target_compile_definitions(bxcan_driver_tests PRIVATE STM32F407xx)
+        target_include_directories(bxcan_driver_tests PRIVATE
+            tests/fakes
+            firmware/common
+        )
     endif()
 else()
     # -------------------------------------------------------------------------

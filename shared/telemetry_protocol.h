@@ -72,6 +72,7 @@ typedef enum {
     TELEMETRY_ERROR_RANGE
 } telemetry_decode_result_t;
 
+/* CRC-8/SAE-J1850: poly 0x1D, init 0xFF, final XOR 0xFF. "123456789" -> 0x4B. */
 uint8_t telemetry_crc8(const uint8_t *data, uint8_t length);
 
 void telemetry_encode_powertrain(const telemetry_powertrain_t *telemetry,

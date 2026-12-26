@@ -39,6 +39,7 @@ typedef struct {
     bool error_warning;
     bool error_passive;
     bool bus_off;
+    bool synchronized; /* false while waiting for an idle bus after (re)start */
     uint32_t bus_off_events;
     uint32_t rx_fifo_overruns;
     uint32_t rx_queue_drops;

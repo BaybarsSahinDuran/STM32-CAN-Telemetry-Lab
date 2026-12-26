@@ -6,9 +6,9 @@
 
 /* STM32F407 Discovery onboard LEDs on GPIOD */
 typedef enum {
-    F407_LED_GREEN  = 12U, /* PD12: Healthy CAN RX */
+    F407_LED_GREEN  = 12U, /* PD12: Toggles per valid CAN RX frame */
     F407_LED_ORANGE = 13U, /* PD13: Timeout / CAN Error Warning */
-    F407_LED_RED    = 14U, /* PD14: Protocol Fault / Bus-Off */
+    F407_LED_RED    = 14U, /* PD14: Pulse = frame fault, solid = CAN down */
     F407_LED_BLUE   = 15U  /* PD15: 0x200 Diagnostics TX / Loopback indicator */
 } f407_led_t;
 

@@ -54,6 +54,33 @@ static void test_can_ringbuf_fifo_and_overflow(void)
     assert(can_ringbuf_count(&rb) == 0U);
 }
 
+static void test_can_ringbuf_flush_keeps_drops(void)
+{
+    can_ringbuf_t rb;
+    can_frame_t frame;
+    uint32_t i;
+
+    memset(&frame, 0, sizeof(frame));
+    can_ringbuf_init(&rb);
+    for (i = 0U; i < CAN_RINGBUF_CAPACITY + 3U; ++i) {
+        (void)can_ringbuf_push(&rb, &frame);
+    }
+
+    can_ringbuf_flush(&rb);
+    assert(can_ringbuf_count(&rb) == 0U);
+    assert(can_ringbuf_drops(&rb) == 3U);
+    assert(!can_ringbuf_pop(&rb, &frame));
+
+    /* The ring stays usable from its non-zero indices */
+    frame.std_id = 0x123U;
+    assert(can_ringbuf_push(&rb, &frame));
+    frame.std_id = 0U;
+    assert(can_ringbuf_pop(&rb, &frame));
+    assert(frame.std_id == 0x123U);
+
+    can_ringbuf_flush(NULL);
+}
+
 static void test_byte_ringbuf_dma_contiguous_slices(void)
 {
     uint8_t storage[16];
@@ -103,6 +130,7 @@ static void test_byte_ringbuf_dma_contiguous_slices(void)
 int main(void)
 {
     test_can_ringbuf_fifo_and_overflow();
+    test_can_ringbuf_flush_keeps_drops();
     test_byte_ringbuf_dma_contiguous_slices();
 
     puts("ringbuf tests passed");

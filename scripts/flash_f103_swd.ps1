@@ -14,8 +14,9 @@ if (-not (Test-Path $elfPath)) {
     throw "Firmware not found at $elfPath. Run 'cmake --build --preset firmware' first."
 }
 
+# Tcl braces keep a path with spaces in one word; PowerShell 5.1 drops embedded quotes
 $elfForward = $elfPath -replace '\\', '/'
 Write-Host ("Flashing STM32F103 ({0}) via ST-Link SWD..." -f $Variant.ToUpper()) -ForegroundColor Cyan
 openocd -f interface/stlink.cfg -f target/stm32f1x.cfg `
-    -c "program `"$elfForward`" verify reset exit"
+    -c "program {$elfForward} verify reset exit"
 exit $LASTEXITCODE

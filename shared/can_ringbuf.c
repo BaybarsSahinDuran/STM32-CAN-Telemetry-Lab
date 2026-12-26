@@ -71,6 +71,14 @@ bool can_ringbuf_pop(can_ringbuf_t *rb, can_frame_t *out_frame)
     return true;
 }
 
+void can_ringbuf_flush(can_ringbuf_t *rb)
+{
+    if (rb == NULL) {
+        return;
+    }
+    rb->read_idx = rb->write_idx;
+}
+
 uint32_t can_ringbuf_count(const can_ringbuf_t *rb)
 {
     if (rb == NULL) {

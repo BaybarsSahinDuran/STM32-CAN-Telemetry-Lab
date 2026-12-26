@@ -38,20 +38,24 @@ $sp = New-Object System.IO.Ports.SerialPort($Port, $BaudRate, [System.IO.Ports.P
 $sp.ReadTimeout  = 2500
 $sp.WriteTimeout = 2500
 
-function Read-ByteStrict([System.IO.Ports.SerialPort]$s) {
-    $b = $s.ReadByte()
+function Read-ByteStrict($s, [string]$stepName) {
+    try {
+        $b = $s.ReadByte()
+    } catch [System.TimeoutException] {
+        throw ("No reply from the STM32 bootloader during {0}. Press RESET with BOOT0=1, then run this script again (needed before every run, because the bootloader only syncs once per reset). If it still fails, check the PA9/PA10 TX/RX crossover, GND and -Port." -f $stepName)
+    }
     if ($b -lt 0) { throw "Unexpected EOF from bootloader" }
     return [byte]$b
 }
 
-function Expect-Ack([System.IO.Ports.SerialPort]$s, [string]$stepName) {
-    $resp = Read-ByteStrict $s
+function Expect-Ack($s, [string]$stepName) {
+    $resp = Read-ByteStrict $s $stepName
     if ($resp -ne $ACK) {
         throw ("Bootloader NACK/error during {0} (received 0x{1:X2}). Press RESET on BluePill with BOOT0=1 and retry." -f $stepName, $resp)
     }
 }
 
-function Send-Address([System.IO.Ports.SerialPort]$s, [uint32]$addr) {
+function Send-Address($s, [uint32]$addr) {
     [byte[]]$buf = @(
         [byte](($addr -shr 24) -band 0xFF),
         [byte](($addr -shr 16) -band 0xFF),
@@ -72,7 +76,7 @@ try {
     Write-Host "Syncing with STM32 ROM UART Bootloader on $Port ($BaudRate 8E1)..." -ForegroundColor Cyan
     [byte[]]$sync = @(0x7F)
     $sp.Write($sync, 0, 1)
-    $first = Read-ByteStrict $sp
+    $first = Read-ByteStrict $sp "sync"
     if ($first -ne $ACK -and $first -ne $NACK) {
         throw ("Unexpected sync byte 0x{0:X2}. Verify BOOT0=1, PA9/PA10 TX/RX crossover, and press RESET." -f $first)
     }
@@ -81,11 +85,11 @@ try {
     [byte[]]$cmdGetId = @(0x02, 0xFD)
     $sp.Write($cmdGetId, 0, 2)
     Expect-Ack $sp "Get-ID"
-    $lenMinusOne = Read-ByteStrict $sp
-    $idHigh      = Read-ByteStrict $sp
-    $idLow       = Read-ByteStrict $sp
+    $lenMinusOne = Read-ByteStrict $sp "Get-ID"
+    $idHigh      = Read-ByteStrict $sp "Get-ID"
+    $idLow       = Read-ByteStrict $sp "Get-ID"
     for ($extra = 1; $extra -lt $lenMinusOne; $extra++) {
-        [void](Read-ByteStrict $sp)
+        [void](Read-ByteStrict $sp "Get-ID")
     }
     Expect-Ack $sp "Get-ID-End"
 
@@ -121,7 +125,9 @@ try {
     # Global mass erase: 0x43 0xBC followed by 0xFF 0x00
     [byte[]]$cmdErase = @(0x43, 0xBC)
     $sp.Write($cmdErase, 0, 2)
-    Expect-Ack $sp "Erase-Cmd"
+    if ((Read-ByteStrict $sp "Erase-Cmd") -ne $ACK) {
+        throw "The bootloader refused the erase command. The chip is probably read-protected, so a RESET will not help. Remove the protection first, for example with STM32CubeProgrammer (this erases the whole Flash)."
+    }
     [byte[]]$globalErase = @(0xFF, 0x00)
     $sp.Write($globalErase, 0, 2)
     $sp.ReadTimeout = 10000
@@ -164,9 +170,9 @@ try {
         Expect-Ack $sp "Read-Verify-Len"
 
         for ($i = 0; $i -lt $alignedLen; $i++) {
-            $got = Read-ByteStrict $sp
+            $got = Read-ByteStrict $sp "Read-Verify-Data"
             if ($got -ne $packet[$i + 1]) {
-                throw ("Verification mismatch at 0x{0:X8}" -f ($baseAddr + $offset + $i))
+                throw ("Verification mismatch at 0x{0:X8}. If it is always the same address, the Flash may be write-protected." -f ($baseAddr + $offset + $i))
             }
         }
 
@@ -177,8 +183,14 @@ try {
     [byte[]]$cmdGo = @(0x21, 0xDE)
     $sp.Write($cmdGo, 0, 2)
     Expect-Ack $sp "Go-Cmd"
-    Send-Address $sp $baseAddr
-    Write-Host "Done! Set BOOT0 jumper back to 0 (GND) so ECU boots automatically on power-up." -ForegroundColor Yellow
+    try {
+        Send-Address $sp $baseAddr
+        Write-Host "Done! The ECU firmware was started by the bootloader." -ForegroundColor Green
+    } catch {
+        # Flash is already verified: a lost last ACK is not a failed flash
+        Write-Host "Flash is verified, but the bootloader did not confirm the start." -ForegroundColor Yellow
+    }
+    Write-Host "Now set the BOOT0 jumper back to 0 (GND) and press RESET, so the ECU boots from Flash from now on." -ForegroundColor Yellow
 } finally {
     if ($sp.IsOpen) { $sp.Close() }
 }

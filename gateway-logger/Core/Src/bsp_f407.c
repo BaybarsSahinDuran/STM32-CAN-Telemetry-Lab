@@ -109,6 +109,9 @@ static void configure_gpio(void)
 
 void bsp_f407_init(void)
 {
+    /* Correct even when address 0 is not aliased to main Flash */
+    SCB->VTOR = FLASH_BASE;
+
     /* Enable Cortex-M4 FPU CP10/CP11 full access */
     SCB->CPACR |= (0xFUL << 20U);
     __DSB();

@@ -59,6 +59,20 @@ uint32_t byte_ringbuf_write(byte_ringbuf_t *rb,
     return to_write;
 }
 
+bool byte_ringbuf_write_all(byte_ringbuf_t *rb,
+                            const uint8_t *data,
+                            uint32_t length)
+{
+    if (rb == NULL || data == NULL || length == 0U) {
+        return false;
+    }
+    if (length > byte_ringbuf_free_space(rb)) {
+        rb->drop_count = rb->drop_count + length;
+        return false;
+    }
+    return byte_ringbuf_write(rb, data, length) == length;
+}
+
 bool byte_ringbuf_push(byte_ringbuf_t *rb, uint8_t byte)
 {
     uint32_t w;

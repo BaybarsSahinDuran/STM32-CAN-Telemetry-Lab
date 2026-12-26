@@ -69,6 +69,23 @@ if(NOT BUILD_FIRMWARE)
         add_host_unit_test(protocol_tests       tests/protocol_tests.c       telemetry_shared)
         add_host_unit_test(gateway_logger_tests tests/gateway_logger_tests.c gateway_logger)
         add_host_unit_test(ringbuf_tests        tests/ringbuf_tests.c        telemetry_shared)
+
+        # Real ECU application logic with a recording bxcan_transmit_std() stub
+        add_host_unit_test(ecu_simulator_tests  tests/ecu_simulator_tests.c  telemetry_shared)
+        target_sources(ecu_simulator_tests PRIVATE ecu-simulator/Core/Src/ecu_simulator.c)
+        target_include_directories(ecu_simulator_tests PRIVATE
+            ecu-simulator/Core/Inc
+            firmware/common
+        )
+
+        # Real bxCAN driver against a fake register block (tests/fakes/stm32f4xx.h)
+        add_host_unit_test(bxcan_driver_tests   tests/bxcan_driver_tests.c   telemetry_shared)
+        target_sources(bxcan_driver_tests PRIVATE firmware/common/bxcan_driver.c)
+        target_compile_definitions(bxcan_driver_tests PRIVATE STM32F407xx)
+        target_include_directories(bxcan_driver_tests PRIVATE
+            tests/fakes
+            firmware/common
+        )
     endif()
 else()
     # -------------------------------------------------------------------------

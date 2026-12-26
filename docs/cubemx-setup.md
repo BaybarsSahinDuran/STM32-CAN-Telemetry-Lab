@@ -41,13 +41,23 @@ Running `.\scripts\flash_f103_uart.ps1` (without `-DetectOnly`) automatically fl
 ## 3. LED Diagnostic Reference
 
 ### STM32F407 Discovery (Gateway / Logger)
-- **Green (`PD12`)**: Toggles on every valid received `0x100` / `0x101` frame.
-- **Orange (`PD13`)**: Active during telemetry timeout or `bxCAN` Error Warning / Error Passive (`TEC`/`REC >= 96`).
-- **Red (`PD14`)**: 250 ms pulse on protocol fault (`CRC`/`RANGE`/`COUNTER`); solid during `Bus-Off`.
-- **Blue (`PD15`)**: 80 ms pulse every 500 ms on `0x200` TX (`NORMAL` mode), or steady 2 Hz blink (`SILENT_LOOPBACK` mode).
 
-### STM32F103 BluePill (ECU Simulator — `PC13` Active-Low LED)
-- **Fast 100 ms blink (5 Hz)**: Healthy CAN TX + Gateway `0x200` heartbeat received!
-- **Medium 250 ms blink (2 Hz)**: Healthy CAN TX (no `0x200` received yet).
-- **Slow 900 ms blink**: Waiting for CAN bus peer ACK (`TEC`/`REC` warning — e.g. transceiver not connected).
-- **Double-strobe burst**: `Bus-Off` state (automatic ISO 11898-1 `ABOM` recovery enabled).
+| LED | Meaning |
+| --- | --- |
+| Green (`PD12`) | Toggles on every valid `0x100` / `0x101` frame, off while telemetry is missing or CAN is down |
+| Orange (`PD13`) | `0x100` or `0x101` timeout, or `bxCAN` error warning / passive |
+| Red (`PD14`) | 250 ms pulse per faulty frame; solid when CAN did not start, the bus was never idle, or Bus-Off |
+| Blue (`PD15`) | 80 ms pulse per queued `0x200`; steady 2 Hz blink in `SILENT_LOOPBACK` mode |
+
+### STM32F103 BluePill (ECU Simulator, `PC13`)
+
+The highest matching row wins. Flash groups repeat every 1.2 s.
+
+| Pattern | Meaning |
+| --- | --- |
+| 2 flashes | Bus-Off, recovers automatically |
+| 3 flashes | CAN not running: init failed, bus never idle, or loopback frames do not come back |
+| 1 flash | Crystal did not start; the HSI fallback is not accurate enough for a real CAN bus |
+| 900 ms slow blink | No peer acknowledges the frames (`TEC`/`REC` warning) |
+| 100 ms fast blink | Gateway `0x200` heartbeat received, or loopback self-test passing |
+| 250 ms blink | Transmitting, no `0x200` received yet |

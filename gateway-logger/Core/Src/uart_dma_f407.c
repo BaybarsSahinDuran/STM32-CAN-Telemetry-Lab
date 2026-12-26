@@ -100,16 +100,16 @@ void uart_dma_f407_init(uint32_t apb1_clock_hz, uint32_t baudrate)
 
 size_t uart_dma_f407_write(const char *data, size_t length)
 {
-    uint32_t queued;
+    bool queued;
     uint32_t primask;
 
     if (data == NULL || length == 0U) {
         return 0U;
     }
 
-    queued = byte_ringbuf_write(&g_tx_ring,
-                                (const uint8_t *)data,
-                                (uint32_t)length);
+    queued = byte_ringbuf_write_all(&g_tx_ring,
+                                    (const uint8_t *)data,
+                                    (uint32_t)length);
 
     primask = __get_PRIMASK();
     __disable_irq();
@@ -120,7 +120,7 @@ size_t uart_dma_f407_write(const char *data, size_t length)
         __enable_irq();
     }
 
-    return (size_t)queued;
+    return queued ? length : 0U;
 }
 
 void uart_dma_f407_puts(const char *str)

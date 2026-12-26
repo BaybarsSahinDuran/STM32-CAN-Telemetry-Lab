@@ -4,11 +4,14 @@
  * Hardware Mapping:
  *   CAN1   : PD0 (RX, internal pull-up), PD1 (TX) @ 500 kbit/s (AF9, P2 header)
  *   USART2 : PA2 (TX), PA3 (RX) @ 115200 8N1 via DMA1_Stream6 (FTDI232 console)
- *   LEDs   : PD12 Green (Valid RX), PD13 Orange (Timeout/Warn),
- *            PD14 Red (Fault/Bus-Off), PD15 Blue (0x200 TX / Loopback Mode)
+ *   LEDs   : PD12 Green  toggles per valid frame, off while telemetry is missing
+ *            PD13 Orange on during timeouts and CAN error warning/passive
+ *            PD14 Red    250 ms pulse per faulty frame; solid while CAN is down
+ *                        (init failed, bus never idle, or Bus-Off)
+ *            PD15 Blue   80 ms pulse per queued 0x200, 2 Hz blink in loopback
  *   Button : PA0 Blue User Button
  *            - Hold at boot or Long-press (>=1.2s): Toggle NORMAL <-> SILENT_LOOPBACK
- *            - Short-press (<0.5s): Inject fault (in Loopback) or print BUS report
+ *            - Short-press (<1.2s): Inject fault (in Loopback) or print status report
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -23,7 +26,10 @@
 #define UART_CONSOLE_BAUDRATE     115200UL
 #define BUTTON_DEBOUNCE_MS        30U
 #define BUTTON_LONG_PRESS_MS      1200U
-#define RED_FAULT_LATCH_MS        250U
+#define RED_FAULT_PULSE_MS        250U
+#define BLUE_DIAG_PULSE_MS        80U
+/* Longer than both GATEWAY_TIMEOUT_MS and GATEWAY_ECU_STATUS_TIMEOUT_MS */
+#define TIMEOUT_INJECT_PAUSE_MS   650U
 #define CLI_LINE_MAX              64U
 
 typedef enum {
@@ -35,20 +41,90 @@ typedef enum {
     INJECT_TIMEOUT_PAUSE
 } loopback_fault_t;
 
+/* Expires permanently, so it cannot re-trigger when the tick wraps around */
+typedef struct {
+    bool active;
+    uint32_t start_ms;
+    uint32_t duration_ms;
+} one_shot_t;
+
 static gateway_logger_t g_logger;
 static can_operating_mode_t g_can_mode = CAN_OPERATING_NORMAL;
+static bool g_can_running;       /* bxCAN is configured in g_can_mode */
+static bool g_can_sync_pending;  /* Report once when the bus is finally idle */
 
 /* Synthetic ECU state used only when running in 1-board SILENT_LOOPBACK mode */
 static uint8_t g_sim_pt_counter;
 static uint8_t g_sim_st_counter;
-static uint32_t g_sim_pause_until_ms;
+static one_shot_t g_sim_pause;
 static loopback_fault_t g_pending_fault = INJECT_NONE;
 static uint8_t g_next_button_fault_idx;
+
+static void one_shot_start(one_shot_t *timer,
+                           uint32_t now_ms,
+                           uint32_t duration_ms)
+{
+    timer->active = true;
+    timer->start_ms = now_ms;
+    timer->duration_ms = duration_ms;
+}
+
+static bool one_shot_active(one_shot_t *timer, uint32_t now_ms)
+{
+    if (timer->active &&
+        (uint32_t)(now_ms - timer->start_ms) >= timer->duration_ms) {
+        timer->active = false;
+    }
+    return timer->active;
+}
+
+static bool loopback_running(void)
+{
+    return g_can_running && g_can_mode == CAN_OPERATING_SILENT_LOOPBACK;
+}
 
 static void uart_sink_adapter(const char *data, size_t length, void *user_ctx)
 {
     (void)user_ctx;
     (void)uart_dma_f407_write(data, length);
+}
+
+static void print_u32(uint32_t value)
+{
+    char digits[11];
+    size_t pos = sizeof(digits) - 1U;
+
+    digits[pos] = '\0';
+    do {
+        digits[--pos] = (char)('0' + (value % 10U));
+        value /= 10U;
+    } while (value != 0U);
+    uart_dma_f407_puts(&digits[pos]);
+}
+
+static void print_board_status(void)
+{
+    if (bsp_f407_using_hse()) {
+        uart_dma_f407_puts("INFO    clock=HSE (8 MHz crystal)");
+    } else {
+        uart_dma_f407_puts("WARN    clock=HSI fallback (crystal did not start), "
+                           "not accurate enough for a real CAN bus");
+    }
+    uart_dma_f407_puts(" uart_tx_dropped=");
+    print_u32(uart_dma_f407_tx_drops());
+    uart_dma_f407_puts(" bytes\r\n");
+}
+
+static void print_status(void)
+{
+    can_bus_health_t health;
+
+    bxcan_get_health(&health);
+    gateway_logger_report_bus_health(&g_logger, &health);
+    if (!g_can_running) {
+        uart_dma_f407_puts("FAULT   can: not running, type 'normal' or 'loopback' to retry\r\n");
+    }
+    print_board_status();
 }
 
 static void print_banner(void)
@@ -58,59 +134,104 @@ static void print_banner(void)
         " STM32F407 Discovery - CAN Telemetry Gateway & Logger\r\n"
         " CAN1: PD0(RX)/PD1(TX) 500 kbit/s | USART2: PA2/PA3 DMA\r\n"
         " Commands: help | status | loopback | normal | clear\r\n"
-        "           inject crc | inject range | inject skip | inject timeout\r\n"
+        " Loopback: inject crc | inject range | inject skip\r\n"
+        "           inject battery | inject timeout\r\n"
         "============================================================\r\n");
+}
+
+/* Leaves g_can_mode unchanged unless the hardware really adopted the mode. */
+static bxcan_status_t start_can(can_operating_mode_t mode)
+{
+    bxcan_status_t st;
+
+    if (g_can_running) {
+        st = bxcan_set_mode(bsp_f407_apb1_hz(), mode, bsp_f407_millis);
+    } else {
+        st = bxcan_init_500k(bsp_f407_apb1_hz(), mode, bsp_f407_millis);
+    }
+    /* Filter Bank 0: ID 0x100 with mask 0x7FE accepts 0x100 and 0x101 only */
+    (void)bxcan_configure_filter_std_mask(0U, 0x100U, 0x7FEU);
+
+    g_can_running = (st == BXCAN_OK) || (st == BXCAN_ERR_START_TIMEOUT);
+    g_can_sync_pending = (st == BXCAN_ERR_START_TIMEOUT);
+    if (g_can_running) {
+        g_can_mode = mode;
+    }
+    return st;
+}
+
+static void report_can_start(bxcan_status_t st)
+{
+    if (!g_can_running) {
+        uart_dma_f407_puts("FAULT   can: bxCAN did not enter the requested mode, CAN is stopped "
+                           "(type 'normal' or 'loopback' to retry)\r\n");
+        return;
+    }
+
     if (g_can_mode == CAN_OPERATING_SILENT_LOOPBACK) {
         uart_dma_f407_puts("INFO    mode=SILENT_LOOPBACK (1-board hardware self-test active)\r\n");
     } else {
-        uart_dma_f407_puts("INFO    mode=NORMAL (2-board transceiver bus active; long-press PA0 for self-test)\r\n");
+        uart_dma_f407_puts("INFO    mode=NORMAL (2-board transceiver bus; long-press PA0 for self-test)\r\n");
+    }
+    if (st == BXCAN_ERR_START_TIMEOUT) {
+        uart_dma_f407_puts("WARN    can: bus is not idle, no frames until it is "
+                           "(check transceiver, PD0 RX and CANH/CANL)\r\n");
     }
 }
 
 static void switch_operating_mode(can_operating_mode_t new_mode)
 {
-    bxcan_status_t st = bxcan_set_mode(bsp_f407_apb1_hz(),
-                                       new_mode,
-                                       bsp_f407_millis);
-    if (st == BXCAN_OK) {
-        g_can_mode = new_mode;
-        gateway_logger_init(&g_logger, uart_sink_adapter, NULL);
-        bxcan_clear_counters();
-        g_sim_pause_until_ms = 0U;
-        g_pending_fault = INJECT_NONE;
+    bxcan_status_t st = start_can(new_mode);
 
-        if (new_mode == CAN_OPERATING_SILENT_LOOPBACK) {
-            uart_dma_f407_puts("INFO    switched to SILENT_LOOPBACK (1-board hardware self-test)\r\n");
-        } else {
-            uart_dma_f407_puts("INFO    switched to NORMAL (2-board external transceiver mode)\r\n");
-        }
-    } else {
-        uart_dma_f407_puts("FAULT   can: mode switch handshake timeout (check PD0 RX line)\r\n");
+    g_sim_pause.active = false;
+    g_pending_fault = INJECT_NONE;
+    if (g_can_running) {
+        /* The handshake may take tens of ms, so sample the time after it */
+        gateway_logger_init(&g_logger, uart_sink_adapter, NULL, bsp_f407_millis());
+        bxcan_clear_counters();
     }
+    report_can_start(st);
+}
+
+/* One pending fault at a time: a second request must not replace the first silently */
+static void queue_fault(loopback_fault_t fault, const char *message)
+{
+    if (g_pending_fault != INJECT_NONE) {
+        uart_dma_f407_puts("INFO    previous fault not sent yet, try again\r\n");
+        return;
+    }
+    g_pending_fault = fault;
+    uart_dma_f407_puts(message);
+}
+
+static void inject_timeout(uint32_t now_ms)
+{
+    one_shot_start(&g_sim_pause, now_ms, TIMEOUT_INJECT_PAUSE_MS);
+    uart_dma_f407_puts("INJECT  pausing loopback TX for 650 ms (0x100 and 0x101 TIMEOUT)\r\n");
 }
 
 static void trigger_next_loopback_fault(uint32_t now_ms)
 {
+    if (g_pending_fault != INJECT_NONE) {
+        uart_dma_f407_puts("INFO    previous fault not sent yet, try again\r\n");
+        return;
+    }
+
     switch (g_next_button_fault_idx % 5U) {
     case 0U:
-        g_pending_fault = INJECT_CRC;
-        uart_dma_f407_puts("INJECT  next 0x100 frame -> corrupted CRC\r\n");
+        queue_fault(INJECT_CRC, "INJECT  next 0x100 frame -> corrupted CRC\r\n");
         break;
     case 1U:
-        g_pending_fault = INJECT_COUNTER_SKIP;
-        uart_dma_f407_puts("INJECT  next 0x100 frame -> rolling counter skip (+2)\r\n");
+        queue_fault(INJECT_COUNTER_SKIP, "INJECT  next 0x100 frame -> rolling counter skip (+2)\r\n");
         break;
     case 2U:
-        g_pending_fault = INJECT_COOLANT_RANGE;
-        uart_dma_f407_puts("INJECT  next 0x100 frame -> coolant 168 C (out of range)\r\n");
+        queue_fault(INJECT_COOLANT_RANGE, "INJECT  next 0x100 frame -> coolant 168 C (out of range)\r\n");
         break;
     case 3U:
-        g_pending_fault = INJECT_BATTERY_RANGE;
-        uart_dma_f407_puts("INJECT  next 0x101 frame -> battery 5.10 V (out of range)\r\n");
+        queue_fault(INJECT_BATTERY_RANGE, "INJECT  next 0x101 frame -> battery 5.10 V (out of range)\r\n");
         break;
     default:
-        g_sim_pause_until_ms = now_ms + 360U;
-        uart_dma_f407_puts("INJECT  pausing loopback TX for 360 ms (triggers TIMEOUT)\r\n");
+        inject_timeout(now_ms);
         break;
     }
     ++g_next_button_fault_idx;
@@ -122,11 +243,8 @@ static void run_loopback_synthetic_ecu(uint32_t now_ms)
     static uint32_t last_st_ms;
     uint8_t frame[TELEMETRY_CAN_DLC];
 
-    if (g_sim_pause_until_ms != 0U) {
-        if ((int32_t)(now_ms - g_sim_pause_until_ms) < 0) {
-            return;
-        }
-        g_sim_pause_until_ms = 0U;
+    if (one_shot_active(&g_sim_pause, now_ms)) {
+        return;
     }
 
     if ((uint32_t)(now_ms - last_pt_ms) >= TELEMETRY_PERIOD_POWERTRAIN_MS) {
@@ -184,19 +302,16 @@ static void run_loopback_synthetic_ecu(uint32_t now_ms)
 
 static void handle_cli_command(const char *cmd, uint32_t now_ms)
 {
-    can_bus_health_t health;
-
     if (cmd[0] == '\0') {
         return;
     }
 
     if (strcmp(cmd, "help") == 0) {
         uart_dma_f407_puts(
-            "CMD     status | loopback | normal | clear | "
+            "CMD     status | loopback | normal | clear | in loopback: "
             "inject crc | inject range | inject skip | inject battery | inject timeout\r\n");
     } else if (strcmp(cmd, "status") == 0) {
-        bxcan_get_health(&health);
-        gateway_logger_report_bus_health(&g_logger, &health);
+        print_status();
     } else if (strcmp(cmd, "loopback") == 0) {
         switch_operating_mode(CAN_OPERATING_SILENT_LOOPBACK);
     } else if (strcmp(cmd, "normal") == 0) {
@@ -205,21 +320,19 @@ static void handle_cli_command(const char *cmd, uint32_t now_ms)
         gateway_monitor_reset_diagnostics(&g_logger.monitor);
         bxcan_clear_counters();
         uart_dma_f407_puts("INFO    diagnostic counters cleared\r\n");
+    } else if (strncmp(cmd, "inject ", 7U) == 0 && !loopback_running()) {
+        uart_dma_f407_puts("INFO    inject works only in loopback mode, nothing queued "
+                           "(type 'loopback' first)\r\n");
     } else if (strcmp(cmd, "inject crc") == 0) {
-        g_pending_fault = INJECT_CRC;
-        uart_dma_f407_puts("INJECT  queued CRC fault\r\n");
+        queue_fault(INJECT_CRC, "INJECT  queued CRC fault\r\n");
     } else if (strcmp(cmd, "inject range") == 0) {
-        g_pending_fault = INJECT_COOLANT_RANGE;
-        uart_dma_f407_puts("INJECT  queued coolant range fault (168 C)\r\n");
+        queue_fault(INJECT_COOLANT_RANGE, "INJECT  queued coolant range fault (168 C)\r\n");
     } else if (strcmp(cmd, "inject skip") == 0) {
-        g_pending_fault = INJECT_COUNTER_SKIP;
-        uart_dma_f407_puts("INJECT  queued rolling counter skip\r\n");
+        queue_fault(INJECT_COUNTER_SKIP, "INJECT  queued rolling counter skip\r\n");
     } else if (strcmp(cmd, "inject battery") == 0) {
-        g_pending_fault = INJECT_BATTERY_RANGE;
-        uart_dma_f407_puts("INJECT  queued battery range fault (5.10 V)\r\n");
+        queue_fault(INJECT_BATTERY_RANGE, "INJECT  queued battery range fault (5.10 V)\r\n");
     } else if (strcmp(cmd, "inject timeout") == 0) {
-        g_sim_pause_until_ms = now_ms + 360U;
-        uart_dma_f407_puts("INJECT  pausing loopback TX for 360 ms\r\n");
+        inject_timeout(now_ms);
     } else {
         uart_dma_f407_puts("INFO    unknown command (type 'help')\r\n");
     }
@@ -279,12 +392,10 @@ static void poll_user_button(uint32_t now_ms, bool ignore_initial_hold)
             long_handled = false;
         } else if (!long_handled) {
             /* Short press released */
-            if (g_can_mode == CAN_OPERATING_SILENT_LOOPBACK) {
+            if (loopback_running()) {
                 trigger_next_loopback_fault(now_ms);
             } else {
-                can_bus_health_t health;
-                bxcan_get_health(&health);
-                gateway_logger_report_bus_health(&g_logger, &health);
+                print_status();
             }
         }
     }
@@ -301,30 +412,24 @@ static void poll_user_button(uint32_t now_ms, bool ignore_initial_hold)
 int main(void)
 {
     uint32_t last_diag_tx_ms = 0U;
-    uint32_t red_led_until_ms = 0U;
-    uint32_t blue_led_until_ms = 0U;
+    one_shot_t red_pulse = {false, 0U, 0U};
+    one_shot_t blue_pulse = {false, 0U, 0U};
     bool boot_button_held;
     bxcan_status_t can_st;
 
     bsp_f407_init();
     uart_dma_f407_init(bsp_f407_apb1_hz(), UART_CONSOLE_BAUDRATE);
-    gateway_logger_init(&g_logger, uart_sink_adapter, NULL);
 
     /* Hold PA0 at power-on to boot directly into 1-board SILENT_LOOPBACK mode */
     boot_button_held = bsp_f407_button_pressed();
-    g_can_mode = boot_button_held
-                     ? CAN_OPERATING_SILENT_LOOPBACK
-                     : CAN_OPERATING_NORMAL;
+    can_st = start_can(boot_button_held ? CAN_OPERATING_SILENT_LOOPBACK
+                                        : CAN_OPERATING_NORMAL);
+    gateway_logger_init(&g_logger, uart_sink_adapter, NULL, bsp_f407_millis());
 
-    can_st = bxcan_init_500k(bsp_f407_apb1_hz(), g_can_mode, bsp_f407_millis);
-    /* Filter Bank 0: ID 0x100 with mask 0x7FE accepts 0x100 and 0x101 only */
-    (void)bxcan_configure_filter_std_mask(0U, 0x100U, 0x7FEU);
-
+    /* About 0.8 KB in total: must stay below the 2048-byte UART TX ring */
     print_banner();
-    if (can_st != BXCAN_OK) {
-        uart_dma_f407_puts("FAULT   can: bxCAN startup handshake timeout\r\n");
-        bsp_f407_led_set(F407_LED_RED, true);
-    }
+    print_board_status();
+    report_can_start(can_st);
     if (boot_button_held) {
         poll_user_button(bsp_f407_millis(), true);
     }
@@ -333,61 +438,80 @@ int main(void)
         uint32_t now_ms = bsp_f407_millis();
         can_frame_t rx_frame;
         can_bus_health_t health;
+        uint32_t frame_faults;
+        bool can_down;
+        bool telemetry_missing;
 
-        if (g_can_mode == CAN_OPERATING_SILENT_LOOPBACK) {
+        if (loopback_running()) {
             run_loopback_synthetic_ecu(now_ms);
         }
 
         /* 1. Drain ISR-populated lock-free CAN RX ring buffer */
         while (bxcan_receive(&rx_frame)) {
+            frame_faults = GATEWAY_FAULT_NONE;
             if (rx_frame.dlc == TELEMETRY_CAN_DLC &&
                 gateway_logger_receive_can(&g_logger,
                                            rx_frame.std_id,
                                            rx_frame.data,
-                                           rx_frame.timestamp_ms)) {
-                uint32_t flags = g_logger.monitor.fault_flags;
-                if ((flags & (GATEWAY_FAULT_CRC |
-                              GATEWAY_FAULT_RANGE |
-                              GATEWAY_FAULT_COUNTER)) != 0U) {
-                    red_led_until_ms = now_ms + RED_FAULT_LATCH_MS;
+                                           rx_frame.timestamp_ms,
+                                           &frame_faults)) {
+                if (frame_faults != GATEWAY_FAULT_NONE) {
+                    one_shot_start(&red_pulse, now_ms, RED_FAULT_PULSE_MS);
                 } else {
                     bsp_f407_led_toggle(F407_LED_GREEN);
                 }
             }
         }
 
+        /* ISR timestamps may be newer than the first sample: take the time again */
+        now_ms = bsp_f407_millis();
+
         /* 2. Periodic protocol timeout monitor */
         gateway_logger_tick(&g_logger, now_ms);
 
         /* 3. Publish 0x200 GATEWAY_DIAGNOSTICS every 500 ms */
-        if ((uint32_t)(now_ms - last_diag_tx_ms) >=
-            TELEMETRY_PERIOD_GATEWAY_DIAG_MS) {
+        if (g_can_running && (uint32_t)(now_ms - last_diag_tx_ms) >=
+                                 TELEMETRY_PERIOD_GATEWAY_DIAG_MS) {
             uint8_t diag_frame[TELEMETRY_CAN_DLC];
             last_diag_tx_ms = now_ms;
             gateway_logger_build_diagnostics(&g_logger, diag_frame);
-            (void)bxcan_transmit_std(TELEMETRY_CAN_ID_GATEWAY_DIAG,
-                                     diag_frame,
-                                     TELEMETRY_CAN_DLC);
-            blue_led_until_ms = now_ms + 80U;
+            if (bxcan_transmit_std(TELEMETRY_CAN_ID_GATEWAY_DIAG,
+                                   diag_frame,
+                                   TELEMETRY_CAN_DLC) == BXCAN_OK) {
+                gateway_logger_ack_diagnostics(&g_logger);
+                one_shot_start(&blue_pulse, now_ms, BLUE_DIAG_PULSE_MS);
+            }
         }
 
         /* 4. Update Discovery diagnostic LEDs from live protocol & silicon state */
         bxcan_get_health(&health);
-        bsp_f407_led_set(
-            F407_LED_ORANGE,
-            ((g_logger.monitor.fault_flags &
-              (GATEWAY_FAULT_TIMEOUT | GATEWAY_FAULT_STATUS_TIMEOUT)) != 0U) ||
-                health.error_warning || health.error_passive);
+        if (g_can_sync_pending && health.synchronized) {
+            g_can_sync_pending = false;
+            uart_dma_f407_puts("INFO    can: bus is idle now, bxCAN synchronized\r\n");
+        }
 
-        bsp_f407_led_set(
-            F407_LED_RED,
-            health.bus_off || ((int32_t)(now_ms - red_led_until_ms) < 0));
+        can_down = !g_can_running || !health.synchronized || health.bus_off;
+        telemetry_missing =
+            (g_logger.monitor.fault_flags &
+             (GATEWAY_FAULT_TIMEOUT | GATEWAY_FAULT_STATUS_TIMEOUT)) != 0U;
 
-        if (g_can_mode == CAN_OPERATING_SILENT_LOOPBACK) {
+        bsp_f407_led_set(F407_LED_ORANGE,
+                         telemetry_missing ||
+                             health.error_warning || health.error_passive);
+
+        bsp_f407_led_set(F407_LED_RED,
+                         one_shot_active(&red_pulse, now_ms) || can_down);
+
+        /* The toggle may have stopped in the ON state */
+        if (can_down || telemetry_missing) {
+            bsp_f407_led_set(F407_LED_GREEN, false);
+        }
+
+        if (loopback_running()) {
             bsp_f407_led_set(F407_LED_BLUE, ((now_ms / 250U) % 2U) == 0U);
         } else {
             bsp_f407_led_set(F407_LED_BLUE,
-                             ((int32_t)(now_ms - blue_led_until_ms) < 0));
+                             one_shot_active(&blue_pulse, now_ms));
         }
 
         /* 5. Poll PA0 button and non-blocking FTDI232 UART CLI */

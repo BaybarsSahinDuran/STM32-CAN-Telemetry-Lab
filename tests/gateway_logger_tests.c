@@ -203,7 +203,7 @@ static void test_ecu_status_diagnostics_and_bus_health(void)
     gateway_logger_tick(&logger, 800U); /* 0x100 was never sent */
     assert(cap.line_count == 1U);
     assert(strcmp(cap.last_line,
-                  "FAULT   timeout: no telemetry since start (800 ms)\r\n") == 0);
+                  "FAULT   timeout: no valid telemetry since start (800 ms)\r\n") == 0);
 
     gateway_logger_tick(&logger, 801U);
     assert(cap.line_count == 2U);
@@ -242,11 +242,11 @@ static void test_startup_and_repeated_timeout_lines(void)
     gateway_logger_tick(&logger, 5251U);
     assert(cap.line_count == 1U);
     assert(strcmp(cap.last_line,
-                  "FAULT   timeout: no telemetry since start (251 ms)\r\n") == 0);
+                  "FAULT   timeout: no valid telemetry since start (251 ms)\r\n") == 0);
     gateway_logger_tick(&logger, 5501U);
     assert(cap.line_count == 2U);
     assert(strcmp(cap.last_line,
-                  "FAULT   timeout: no ecu status since start (501 ms)\r\n") == 0);
+                  "FAULT   timeout: no valid ecu status since start (501 ms)\r\n") == 0);
 
     for (t = 5502U; t < 6251U; ++t) {
         gateway_logger_tick(&logger, t);
@@ -255,7 +255,7 @@ static void test_startup_and_repeated_timeout_lines(void)
     gateway_logger_tick(&logger, 6251U);
     assert(cap.line_count == 3U);
     assert(strcmp(cap.last_line,
-                  "FAULT   timeout: no telemetry since start (1251 ms)\r\n") == 0);
+                  "FAULT   timeout: no valid telemetry since start (1251 ms)\r\n") == 0);
     gateway_logger_tick(&logger, 6500U);
     assert(cap.line_count == 3U);
     gateway_logger_tick(&logger, 6501U);
@@ -363,6 +363,37 @@ static void test_diagnostics_ack(void)
     assert(diag.rolling_counter == 2U);
 }
 
+static void test_values_and_names_that_are_easy_to_misprint(void)
+{
+    gateway_monitor_t monitor;
+    can_bus_health_t health = {0};
+    char line[256];
+    telemetry_powertrain_t pt = {.rpm = 900U, .coolant_c = -7, .rolling_counter = 1U};
+    telemetry_ecu_status_t status = {
+        .state = ECU_STATE_RUNNING, .status_flags = 0x0AU, .battery_mv = 13050U,
+        .rolling_counter = 1U
+    };
+    uint8_t frame[TELEMETRY_CAN_DLC];
+
+    gateway_monitor_init(&monitor, 0U);
+    telemetry_encode_powertrain(&pt, frame);
+    gateway_monitor_receive(&monitor, frame, 10U);
+    telemetry_encode_ecu_status(&status, frame);
+    gateway_monitor_receive_ecu_status(&monitor, frame, 10U);
+
+    (void)gateway_logger_format_status(&monitor, 10U, line, sizeof(line));
+    assert(strstr(line, "coolant=-7 C") != NULL);
+    (void)gateway_logger_format_ecu_status(&monitor, line, sizeof(line));
+    assert(strstr(line, "battery=13.05 V flags=0x0A") != NULL);
+
+    health.error_warning = true;
+    (void)gateway_logger_format_bus_health(&health, &monitor, line, sizeof(line));
+    assert(strstr(line, "state=ERR_WARN ") != NULL);
+    health.bus_off = true;
+    (void)gateway_logger_format_bus_health(&health, &monitor, line, sizeof(line));
+    assert(strstr(line, "state=BUS_OFF ") != NULL);
+}
+
 static void test_worst_case_bus_line_is_not_truncated(void)
 {
     gateway_logger_t logger;
@@ -403,6 +434,7 @@ int main(void)
     test_timestamp_ahead_of_main_loop();
     test_frame_result_is_per_message();
     test_diagnostics_ack();
+    test_values_and_names_that_are_easy_to_misprint();
     test_worst_case_bus_line_is_not_truncated();
 
     puts("gateway logger tests passed");

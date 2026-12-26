@@ -16,6 +16,11 @@ typedef struct {
 /* capacity must be a non-zero power of two (e.g. 128, 512, 2048). */
 bool byte_ringbuf_init(byte_ringbuf_t *rb, uint8_t *storage, uint32_t capacity);
 
+/* Writes all bytes or none, so a log line is never cut; adds a refused length to drop_count. */
+bool byte_ringbuf_write_all(byte_ringbuf_t *rb,
+                            const uint8_t *data,
+                            uint32_t length);
+
 /* Writes as many bytes as fit without blocking; adds any overflow to drop_count. */
 uint32_t byte_ringbuf_write(byte_ringbuf_t *rb,
                             const uint8_t *data,

@@ -204,7 +204,7 @@ static void fmt_timeout(fmt_buf_t *f,
 {
     uint32_t elapsed_ms = gateway_monitor_elapsed_ms(now_ms, stream->last_rx_ms);
 
-    fmt_str(f, stream->seen ? "FAULT   timeout: no valid " : "FAULT   timeout: no ");
+    fmt_str(f, "FAULT   timeout: no valid ");
     fmt_str(f, message_name);
     fmt_str(f, stream->seen ? " for " : " since start (");
     fmt_u32(f, elapsed_ms);

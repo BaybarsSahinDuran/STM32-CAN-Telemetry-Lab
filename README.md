@@ -94,7 +94,7 @@ ctest --preset default
 - **Auto-detect C6 vs C8 & Flash F103 via FTDI232 (`BOOT0=1`, `PA9`/`PA10`)**: `.\scripts\flash_f103_uart.ps1`
 - **Open Interactive FTDI232 Serial Console (`PA2`/`PA3` @ 115200 8N1)**: `.\scripts\serial_monitor.ps1`
 
-> Both boards must run firmware from the same commit. Since the CRC became standard SAE J1850, a mixed pair reports a CRC fault on every frame.
+> Both boards must run firmware from the same commit. Since the CRC became standard SAE J1850, a mixed pair reports a CRC fault on every frame, plus both timeouts because no valid frame arrives.
 
 See [docs/wiring.md](docs/wiring.md) for full pinout connections and [docs/cubemx-setup.md](docs/cubemx-setup.md) for the single-board `SILENT_LOOPBACK` bring-up guide and LED diagnostic codes.
 

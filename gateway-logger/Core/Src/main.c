@@ -11,7 +11,7 @@
  *            PD15 Blue   80 ms pulse per queued 0x200, 2 Hz blink in loopback
  *   Button : PA0 Blue User Button
  *            - Hold at boot or Long-press (>=1.2s): Toggle NORMAL <-> SILENT_LOOPBACK
- *            - Short-press (<0.5s): Inject fault (in Loopback) or print status report
+ *            - Short-press (<1.2s): Inject fault (in Loopback) or print status report
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -193,6 +193,17 @@ static void switch_operating_mode(can_operating_mode_t new_mode)
     report_can_start(st);
 }
 
+/* One pending fault at a time: a second request must not replace the first silently */
+static void queue_fault(loopback_fault_t fault, const char *message)
+{
+    if (g_pending_fault != INJECT_NONE) {
+        uart_dma_f407_puts("INFO    previous fault not sent yet, try again\r\n");
+        return;
+    }
+    g_pending_fault = fault;
+    uart_dma_f407_puts(message);
+}
+
 static void inject_timeout(uint32_t now_ms)
 {
     one_shot_start(&g_sim_pause, now_ms, TIMEOUT_INJECT_PAUSE_MS);
@@ -201,22 +212,23 @@ static void inject_timeout(uint32_t now_ms)
 
 static void trigger_next_loopback_fault(uint32_t now_ms)
 {
+    if (g_pending_fault != INJECT_NONE) {
+        uart_dma_f407_puts("INFO    previous fault not sent yet, try again\r\n");
+        return;
+    }
+
     switch (g_next_button_fault_idx % 5U) {
     case 0U:
-        g_pending_fault = INJECT_CRC;
-        uart_dma_f407_puts("INJECT  next 0x100 frame -> corrupted CRC\r\n");
+        queue_fault(INJECT_CRC, "INJECT  next 0x100 frame -> corrupted CRC\r\n");
         break;
     case 1U:
-        g_pending_fault = INJECT_COUNTER_SKIP;
-        uart_dma_f407_puts("INJECT  next 0x100 frame -> rolling counter skip (+2)\r\n");
+        queue_fault(INJECT_COUNTER_SKIP, "INJECT  next 0x100 frame -> rolling counter skip (+2)\r\n");
         break;
     case 2U:
-        g_pending_fault = INJECT_COOLANT_RANGE;
-        uart_dma_f407_puts("INJECT  next 0x100 frame -> coolant 168 C (out of range)\r\n");
+        queue_fault(INJECT_COOLANT_RANGE, "INJECT  next 0x100 frame -> coolant 168 C (out of range)\r\n");
         break;
     case 3U:
-        g_pending_fault = INJECT_BATTERY_RANGE;
-        uart_dma_f407_puts("INJECT  next 0x101 frame -> battery 5.10 V (out of range)\r\n");
+        queue_fault(INJECT_BATTERY_RANGE, "INJECT  next 0x101 frame -> battery 5.10 V (out of range)\r\n");
         break;
     default:
         inject_timeout(now_ms);
@@ -312,17 +324,13 @@ static void handle_cli_command(const char *cmd, uint32_t now_ms)
         uart_dma_f407_puts("INFO    inject works only in loopback mode, nothing queued "
                            "(type 'loopback' first)\r\n");
     } else if (strcmp(cmd, "inject crc") == 0) {
-        g_pending_fault = INJECT_CRC;
-        uart_dma_f407_puts("INJECT  queued CRC fault\r\n");
+        queue_fault(INJECT_CRC, "INJECT  queued CRC fault\r\n");
     } else if (strcmp(cmd, "inject range") == 0) {
-        g_pending_fault = INJECT_COOLANT_RANGE;
-        uart_dma_f407_puts("INJECT  queued coolant range fault (168 C)\r\n");
+        queue_fault(INJECT_COOLANT_RANGE, "INJECT  queued coolant range fault (168 C)\r\n");
     } else if (strcmp(cmd, "inject skip") == 0) {
-        g_pending_fault = INJECT_COUNTER_SKIP;
-        uart_dma_f407_puts("INJECT  queued rolling counter skip\r\n");
+        queue_fault(INJECT_COUNTER_SKIP, "INJECT  queued rolling counter skip\r\n");
     } else if (strcmp(cmd, "inject battery") == 0) {
-        g_pending_fault = INJECT_BATTERY_RANGE;
-        uart_dma_f407_puts("INJECT  queued battery range fault (5.10 V)\r\n");
+        queue_fault(INJECT_BATTERY_RANGE, "INJECT  queued battery range fault (5.10 V)\r\n");
     } else if (strcmp(cmd, "inject timeout") == 0) {
         inject_timeout(now_ms);
     } else {

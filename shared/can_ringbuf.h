@@ -24,6 +24,9 @@ bool can_ringbuf_push(can_ringbuf_t *rb, const can_frame_t *frame);
 /* Main-loop single-consumer pop. Returns false if empty. */
 bool can_ringbuf_pop(can_ringbuf_t *rb, can_frame_t *out_frame);
 
+/* Consumer-side discard of all queued frames; drop_count is kept. */
+void can_ringbuf_flush(can_ringbuf_t *rb);
+
 uint32_t can_ringbuf_count(const can_ringbuf_t *rb);
 uint32_t can_ringbuf_drops(const can_ringbuf_t *rb);
 

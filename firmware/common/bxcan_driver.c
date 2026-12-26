@@ -33,66 +33,79 @@ static volatile uint32_t g_tx_mailbox_drops;
 static volatile bool g_prev_bus_off;
 
 /*
- * Computes exact 500.000 kbit/s bit timing with ~81%..87.5% sample point
- * across supported APB1 bus clock frequencies (HSE and HSI-fallback clocks).
+ * Exact 500 kbit/s timings, sample point 78..81 %, SJW = BS2.
+ *
+ * Oscillator tolerance per node is the smaller of
+ *   SJW / (20 * NBT)  and  min(PS1, PS2) / (2 * (13 * NBT - PS2)),
+ * with PS2 = BS2 and the propagation segment taken from BS1 so PS1 >= PS2.
+ * The second condition limits every row: +/-0.84 % at 42 MHz, +/-0.87 % at
+ * 36 MHz and +/-0.73 % for the 16 TQ rows. The HSI is only about +/-1 % at
+ * 25 C and worse over temperature, so HSI-derived clocks suit loopback only.
  */
 static bool compute_500k_timing(uint32_t apb1_hz, bxcan_timing_t *out)
 {
     switch (apb1_hz) {
-    case 42000000UL: /* STM32F407 @ 168 MHz (APB1 = 42 MHz): 14 TQ, 85.7% SP */
+    case 42000000UL: /* STM32F407 @ 168 MHz: 14 TQ, 78.6% SP */
         out->prescaler = 6U;
-        out->bs1_tq = 11U;
-        out->bs2_tq = 2U;
-        out->sjw_tq = 1U;
-        return true;
-    case 36000000UL: /* STM32F103 @ 72 MHz HSE (APB1 = 36 MHz): 18 TQ, 83.3% SP */
-        out->prescaler = 4U;
-        out->bs1_tq = 14U;
+        out->bs1_tq = 10U;
         out->bs2_tq = 3U;
-        out->sjw_tq = 1U;
+        out->sjw_tq = 3U;
         return true;
-    case 32000000UL: /* STM32F103 @ 64 MHz HSI-PLL (APB1 = 32 MHz): 16 TQ, 81.3% SP */
+    case 36000000UL: /* STM32F103 @ 72 MHz HSE: 18 TQ, 77.8% SP */
+        out->prescaler = 4U;
+        out->bs1_tq = 13U;
+        out->bs2_tq = 4U;
+        out->sjw_tq = 4U;
+        return true;
+    case 32000000UL: /* STM32F103 @ 64 MHz HSI-PLL: 16 TQ, 81.3% SP */
         out->prescaler = 4U;
         out->bs1_tq = 12U;
         out->bs2_tq = 3U;
-        out->sjw_tq = 1U;
+        out->sjw_tq = 3U;
         return true;
-    case 16000000UL: /* Raw 16 MHz HSI (F407 fallback): 16 TQ, 87.5% SP */
+    case 16000000UL: /* Raw 16 MHz HSI (F407): 16 TQ, 81.3% SP */
         out->prescaler = 2U;
-        out->bs1_tq = 13U;
-        out->bs2_tq = 2U;
-        out->sjw_tq = 1U;
+        out->bs1_tq = 12U;
+        out->bs2_tq = 3U;
+        out->sjw_tq = 3U;
         return true;
-    case 8000000UL: /* Raw 8 MHz HSI (F103 fallback): 16 TQ, 87.5% SP */
+    case 8000000UL: /* Raw 8 MHz HSI (F103): 16 TQ, 81.3% SP */
         out->prescaler = 1U;
-        out->bs1_tq = 13U;
-        out->bs2_tq = 2U;
-        out->sjw_tq = 1U;
+        out->bs1_tq = 12U;
+        out->bs2_tq = 3U;
+        out->sjw_tq = 3U;
         return true;
     default:
         return false;
     }
 }
 
-static bool wait_msr_mask(uint32_t mask,
+static bool wait_reg_mask(const volatile uint32_t *reg,
+                          uint32_t mask,
                           uint32_t expected,
-                          bxcan_tick_fn tick_fn,
-                          uint32_t timeout_ms)
+                          bxcan_tick_fn tick_fn)
 {
     uint32_t start = tick_fn();
 
-    while ((CAN1->MSR & mask) != expected) {
-        if ((uint32_t)(tick_fn() - start) > timeout_ms) {
+    while ((*reg & mask) != expected) {
+        if ((uint32_t)(tick_fn() - start) > BXCAN_HANDSHAKE_TIMEOUT_MS) {
             return false;
         }
     }
     return true;
 }
 
-static bxcan_status_t apply_btr_and_start(const bxcan_timing_t *timing,
-                                          can_operating_mode_t mode,
-                                          bxcan_tick_fn tick_fn)
+static void abort_tx_mailboxes(void)
 {
+    CAN1->TSR = (CAN_TSR_ABRQ0 | CAN_TSR_ABRQ1 | CAN_TSR_ABRQ2);
+}
+
+/* Shared by init and set_mode. The CAN interrupts stay masked on INIT_TIMEOUT. */
+static bxcan_status_t reset_and_start(const bxcan_timing_t *timing,
+                                      can_operating_mode_t mode,
+                                      bxcan_tick_fn tick_fn)
+{
+    bool synchronized;
     uint32_t btr = ((uint32_t)(timing->prescaler - 1U) & 0x3FFUL) |
                    (((uint32_t)(timing->bs1_tq - 1U) & 0x0FUL) << 16U) |
                    (((uint32_t)(timing->bs2_tq - 1U) & 0x07UL) << 20U) |
@@ -104,13 +117,31 @@ static bxcan_status_t apply_btr_and_start(const bxcan_timing_t *timing,
         btr |= (CAN_BTR_LBKM | CAN_BTR_SILM);
     }
 
-    /* Exit Sleep and request Initialization Mode */
-    CAN1->MCR &= ~CAN_MCR_SLEEP;
-    CAN1->MCR |= CAN_MCR_INRQ;
-    if (!wait_msr_mask(CAN_MSR_INAK, CAN_MSR_INAK,
-                       tick_fn, BXCAN_HANDSHAKE_TIMEOUT_MS)) {
+    NVIC_DisableIRQ(BXCAN_RX0_IRQN);
+    NVIC_DisableIRQ(BXCAN_SCE_IRQN);
+
+    /*
+     * A plain INRQ waits for the current bus activity to end, which never
+     * happens on a stuck-dominant bus. Master reset ends it, but is only
+     * documented to reset MCR and the FIFO fill levels: everything else is
+     * rewritten below, except the filters, which must survive.
+     */
+    abort_tx_mailboxes();
+    CAN1->MCR |= CAN_MCR_RESET;
+    if (!wait_reg_mask(&CAN1->MCR, CAN_MCR_RESET, 0U, tick_fn)) {
         return BXCAN_ERR_INIT_TIMEOUT;
     }
+    can_ringbuf_flush(&g_rx_ring);
+
+    /* Reset leaves the cell asleep; init needs SLEEP cleared along with INRQ */
+    CAN1->MCR = (CAN1->MCR & ~CAN_MCR_SLEEP) | CAN_MCR_INRQ;
+    if (!wait_reg_mask(&CAN1->MSR, CAN_MSR_INAK, CAN_MSR_INAK, tick_fn)) {
+        return BXCAN_ERR_INIT_TIMEOUT;
+    }
+
+    /* Catches a mailbox that was mid-transmission at the first request */
+    abort_tx_mailboxes();
+    g_prev_bus_off = ((CAN1->ESR & CAN_ESR_BOFF) != 0U);
 
     /*
      * ABOM: Automatic Bus-Off recovery (ISO 11898-1 128 x 11 recessive bits)
@@ -120,6 +151,7 @@ static bxcan_status_t apply_btr_and_start(const bxcan_timing_t *timing,
     CAN1->MCR &= ~(CAN_MCR_TTCM | CAN_MCR_RFLM | CAN_MCR_NART);
     CAN1->MCR |= (CAN_MCR_ABOM | CAN_MCR_AWUM | CAN_MCR_TXFP);
     CAN1->BTR = btr;
+    g_current_mode = mode;
 
     /* Enable RX FIFO0 message-pending + Bus-Off / Error-Passive / Warning IRQs */
     CAN1->IER = (CAN_IER_FMPIE0 |
@@ -130,13 +162,16 @@ static bxcan_status_t apply_btr_and_start(const bxcan_timing_t *timing,
 
     /* Leave Initialization Mode (waits for 11 consecutive recessive bits on RX) */
     CAN1->MCR &= ~CAN_MCR_INRQ;
-    if (!wait_msr_mask(CAN_MSR_INAK, 0U,
-                       tick_fn, BXCAN_HANDSHAKE_TIMEOUT_MS)) {
-        return BXCAN_ERR_START_TIMEOUT;
-    }
+    synchronized = wait_reg_mask(&CAN1->MSR, CAN_MSR_INAK, 0U, tick_fn);
 
-    g_current_mode = mode;
-    return BXCAN_OK;
+    /* Also without sync: the hardware may still join the bus later */
+    NVIC_SetPriority(BXCAN_RX0_IRQN, 2U);
+    NVIC_EnableIRQ(BXCAN_RX0_IRQN);
+
+    NVIC_SetPriority(BXCAN_SCE_IRQN, 3U);
+    NVIC_EnableIRQ(BXCAN_SCE_IRQN);
+
+    return synchronized ? BXCAN_OK : BXCAN_ERR_START_TIMEOUT;
 }
 
 bxcan_status_t bxcan_init_500k(uint32_t apb1_clock_hz,
@@ -144,7 +179,6 @@ bxcan_status_t bxcan_init_500k(uint32_t apb1_clock_hz,
                                bxcan_tick_fn tick_ms_fn)
 {
     bxcan_timing_t timing;
-    bxcan_status_t status;
 
     if (tick_ms_fn == NULL) {
         return BXCAN_ERR_INVALID_ARG;
@@ -160,25 +194,8 @@ bxcan_status_t bxcan_init_500k(uint32_t apb1_clock_hz,
     g_bus_off_events = 0U;
     g_rx_fifo_overruns = 0U;
     g_tx_mailbox_drops = 0U;
-    g_prev_bus_off = false;
 
-    /* Master software reset of CAN1 state machine */
-    CAN1->MCR |= CAN_MCR_RESET;
-    while ((CAN1->MCR & CAN_MCR_RESET) != 0U) {
-    }
-
-    status = apply_btr_and_start(&timing, mode, tick_ms_fn);
-    if (status != BXCAN_OK) {
-        return status;
-    }
-
-    NVIC_SetPriority(BXCAN_RX0_IRQN, 2U);
-    NVIC_EnableIRQ(BXCAN_RX0_IRQN);
-
-    NVIC_SetPriority(BXCAN_SCE_IRQN, 3U);
-    NVIC_EnableIRQ(BXCAN_SCE_IRQN);
-
-    return BXCAN_OK;
+    return reset_and_start(&timing, mode, tick_ms_fn);
 }
 
 bxcan_status_t bxcan_set_mode(uint32_t apb1_clock_hz,
@@ -194,9 +211,7 @@ bxcan_status_t bxcan_set_mode(uint32_t apb1_clock_hz,
         return BXCAN_ERR_UNSUPPORTED_CLOCK;
     }
 
-    /* Abort any pending TX mailboxes cleanly before switching mode */
-    CAN1->TSR |= (CAN_TSR_ABRQ0 | CAN_TSR_ABRQ1 | CAN_TSR_ABRQ2);
-    return apply_btr_and_start(&timing, mode, tick_ms_fn);
+    return reset_and_start(&timing, mode, tick_ms_fn);
 }
 
 bxcan_status_t bxcan_configure_filter_std_mask(uint8_t filter_bank,
@@ -298,6 +313,8 @@ void bxcan_get_health(can_bus_health_t *out_health)
     out_health->error_warning = ((esr & CAN_ESR_EWGF) != 0U);
     out_health->error_passive = ((esr & CAN_ESR_EPVF) != 0U);
     out_health->bus_off = ((esr & CAN_ESR_BOFF) != 0U);
+    out_health->synchronized =
+        ((CAN1->MSR & (CAN_MSR_INAK | CAN_MSR_SLAK)) == 0U);
     out_health->last_error_code = (can_lec_t)((esr & CAN_ESR_LEC) >> 4U);
     out_health->tec = (uint8_t)((esr & CAN_ESR_TEC) >> 16U);
     out_health->rec = (uint8_t)((esr & CAN_ESR_REC) >> 24U);

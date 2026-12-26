@@ -22,8 +22,9 @@ if ($Rebuild -or -not (Test-Path $elfPath)) {
     }
 }
 
+# Tcl braces keep a path with spaces in one word; PowerShell 5.1 drops embedded quotes
 $elfForward = $elfPath -replace '\\', '/'
 Write-Host "[2/2] Flashing STM32F407 Discovery via onboard ST-LINK/V2..." -ForegroundColor Cyan
 openocd -f interface/stlink.cfg -f target/stm32f4x.cfg `
-    -c "program `"$elfForward`" verify reset exit"
+    -c "program {$elfForward} verify reset exit"
 exit $LASTEXITCODE

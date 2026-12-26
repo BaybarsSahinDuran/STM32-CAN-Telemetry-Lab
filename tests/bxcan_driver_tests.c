@@ -570,8 +570,8 @@ static void test_filter_encoding(void)
     assert(g_can.sFilterRegister[3].FR2 == 0xFFC00006UL);
     assert(g_can.FA1R == 0x08UL);
     assert(g_can.FS1R == 0x08UL);
-    assert(g_can.FM1R == ~0x08UL);
-    assert(g_can.FFA1R == ~0x08UL);
+    assert(g_can.FM1R == 0xFFFFFFF7UL);
+    assert(g_can.FFA1R == 0xFFFFFFF7UL);
     assert(g_can.FMR == (FMR_RESET_VALUE & ~CAN_FMR_FINIT));
 
     /* Bits above the 11-bit ID are ignored */

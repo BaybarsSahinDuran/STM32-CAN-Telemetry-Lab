@@ -7,7 +7,7 @@ Use two **3.3 V CAN transceivers** (recommended: **SN65HVD230** breakout modules
 ```text
 STM32F103 BluePill (ECU)                 STM32F407 Discovery (Gateway)
 ------------------------                 -----------------------------
-PB9 (CAN_TX) ---> TXD   [SN65HVD230]     [SN65HVD230]   RXD <--- PD0 (CAN1_RX, P2)
+PB9 (CAN_TX) ---> TXD   [SN65HVD230]     [SN65HVD230]   RXD ---> PD0 (CAN1_RX, P2)
 PB8 (CAN_RX) <--- RXD                    TXD <------------------ PD1 (CAN1_TX, P2)
 3.3V -----------> VCC                    VCC <------------------ 3V / VDD
 GND ------------> GND ================== GND <------------------ GND
@@ -18,10 +18,24 @@ GND ------------> GND ================== GND <------------------ GND
 
 ### Pin Selection Notes
 - **BluePill (`STM32F103C6 / C8`)**: `CAN1` is remapped to **`PB8` (`CAN_RX`) / `PB9` (`CAN_TX`)** so `PA11`/`PA12` remain completely isolated for the onboard Micro-USB port.
-  - Touch **`PB12` → `GND`** briefly to cycle live hardware fault injection (`CRC` → `Counter Skip` → `168 °C Coolant` → `5.1 V Battery` → `360 ms Timeout`).
+  - Touch **`PB12` → `GND`** briefly to step through the fault cycle in the table below. Wait at least 100 ms between touches.
   - Jumper **`PB13` → `GND`** at reset to boot the F103 in single-board `SILENT_LOOPBACK` self-test mode.
 - **STM32F407 Discovery**: `CAN1` uses **`PD0` (`CAN1_RX`) / `PD1` (`CAN1_TX`)** (`AF9` on the P2 header), avoiding all onboard USB OTG (`PA11/PA12`) and Audio DAC (`PB6/PB9`) conflicts.
 - **Termination**: Ensure exactly two **120 Ω** resistors exist across `CANH` and `CANL` (one at each end of the bus; most SN65HVD230 modules already populate a 120 Ω resistor on the PCB — measure `~60 Ω` between `CANH` and `CANL` with power off when both modules are connected in parallel).
+
+---
+
+### Fault Cycle (`PB12`)
+
+| Touch | Injected condition | Expected gateway reaction |
+| ---: | --- | --- |
+| 1 | One corrupted `0x100` | `CRC` |
+| 2 | Rolling counter jumps by 2 | `COUNTER` |
+| 3 | One `0x100` with 168 °C coolant | `RANGE`, then `SENSOR` flag in the next `0x101` |
+| 4 | One `0x101` with 5.1 V battery | `RANGE`, then `SENSOR` flag in the next `0x101` |
+| 5 | No transmission for 650 ms | `TIMEOUT` and `STATUS_TIMEOUT` |
+| 6 | Overheat episode, 12 s, up to about 118 °C | No fault: `DERATED` state and `OVERHEAT` flag |
+| 7 | Low-battery episode, 8 s, down to about 10.8 V | No fault: `LOW_BATT` flag |
 
 ---
 

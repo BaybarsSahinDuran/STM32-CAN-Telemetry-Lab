@@ -17,10 +17,10 @@ flowchart LR
 ## Firmware Architecture Highlights
 
 - **Direct CMSIS Bare-Metal Drivers (Zero Heap, Zero Blocking Polling)**:
-  - Unified `bxCAN` driver ([bxcan_driver.c](firmware/common/bxcan_driver.c)) with exact `500.000 kbit/s` bit-timing across HSE and automatic HSI-fallback clocks, `TXFP` chronological FIFO mailbox ordering, `ABOM` automatic ISO 11898-1 Bus-Off recovery, 32-bit hardware ID/mask filtering, and live `CAN_ESR` (`TEC`/`REC`/`LEC`/`BOFF`) health telemetry.
+  - Unified `bxCAN` driver ([bxcan_driver.c](firmware/common/bxcan_driver.c)) with `500 kbit/s` bit timing and wide resynchronization margin (SJW = BS2), `TXFP` chronological FIFO mailbox ordering, `ABOM` automatic ISO 11898-1 Bus-Off recovery, 32-bit hardware ID/mask filtering, and live `CAN_ESR` (`TEC`/`REC`/`LEC`/`BOFF`) health telemetry. A bus that is stuck at power-up is reported and joined automatically once it recovers. If the crystal does not start, the boards fall back to the internal HSI oscillator, which is only accurate enough for loopback mode; both boards report this.
   - Lock-free Single-Producer Single-Consumer ISR-to-main ring buffers ([can_ringbuf.c](shared/can_ringbuf.c), [byte_ringbuf.c](shared/byte_ringbuf.c)) with ARMv7-M `dmb` memory barriers and zero-copy contiguous DMA slice chaining.
   - Non-blocking `DMA1_Stream6` circular `USART2` transmitter + `RXNE` interrupt CLI ([uart_dma_f407.c](gateway-logger/Core/Src/uart_dma_f407.c)) — **0 µs CPU blocking** during 50 Hz UART logging.
-  - Dual `STM32F103` builds: both **Low-Density `STM32F103C6` (`32 KB Flash / 10 KB SRAM`, `_estack = 0x20002800`)** and **Medium-Density `STM32F103C8` (`64 KB Flash / 20 KB SRAM`)** are built side-by-side (`~3.5 KB` Flash, `< 1 KB` static RAM) with automatic silicon PID detection over FTDI232.
+  - Dual `STM32F103` builds: both **Low-Density `STM32F103C6` (`32 KB Flash / 10 KB SRAM`, `_estack = 0x20002800`)** and **Medium-Density `STM32F103C8` (`64 KB Flash / 20 KB SRAM`)** are built side-by-side (`~4.2 KB` Flash, `< 1 KB` static RAM) with automatic silicon PID detection over FTDI232.
   - Built-in **1-Board `SILENT_LOOPBACK` Hardware Self-Test Mode** on `STM32F407 Discovery` (hold `PA0` for 1.2 s or send `loopback` over UART) so the entire `bxCAN` silicon path and fault scenarios can be exercised before external CAN transceivers are connected.
 
 ## CAN Message Specification
@@ -44,7 +44,7 @@ flowchart LR
 ### `0x101` (`ECU_STATUS`)
 | Byte(s) | Field | Type / scaling | Valid range |
 | --- | --- | --- | --- |
-| 0 | ECU state | `uint8` (`0=INIT`, `1=RUNNING`, `2=DERATED`, `3=FAULT`) | 0–3 |
+| 0 | ECU state | `uint8` (`0=INIT` for the first 1.5 s, `1=RUNNING`, `2=DERATED` while overheated, `3=FAULT` reserved) | 0–3 |
 | 1 | Status flags | `uint8` bitmask (`OVERHEAT`, `LOW_BATT`, `SENSOR`, `TX_DROP`) | `0x00–0x0F` |
 | 2–3 | Battery voltage | `uint16`, mV, little-endian | 6000–18000 mV |
 | 4–5 | Uptime | `uint16`, seconds, little-endian | 0–65535 s |
@@ -54,13 +54,21 @@ flowchart LR
 ### `0x200` (`GATEWAY_DIAGNOSTICS`)
 | Byte(s) | Field | Type / scaling | Valid range |
 | --- | --- | --- | --- |
-| 0 | Active fault flags | `uint8` bitmask (`TIMEOUT`, `CRC`, `RANGE`, `COUNTER`, `STATUS_TIMEOUT`) | `0x00–0x1F` |
+| 0 | Fault flags, active or raised since the previous `0x200` | `uint8` bitmask (`TIMEOUT`, `CRC`, `RANGE`, `COUNTER`, `STATUS_TIMEOUT`) | `0x00–0x1F` |
 | 1 | CRC error count | `uint8`, saturating at 255 | 0–255 |
 | 2 | Range error count | `uint8`, saturating at 255 | 0–255 |
 | 3 | Counter error count | `uint8`, saturating at 255 | 0–255 |
 | 4–5 | Valid RX frame count | `uint16`, modulo 65536, little-endian | 0–65535 |
 | 6 | Rolling counter | `uint8`, modulo 256 | increments every frame |
 | 7 | CRC-8 | SAE J1850, bytes 0–6 | — |
+
+### How the gateway judges frames
+
+- Each message has its own fault state, so a good `0x101` never hides a bad `0x100`.
+- A corrupted frame counts as one CRC fault. The missing counter value behind it is not reported a second time.
+- An out-of-range frame still proves that the ECU is alive, so it raises `RANGE` but not `TIMEOUT`.
+- Timeouts (`0x100` after 250 ms, `0x101` after 500 ms) also run from power-up, so an ECU that was never connected is reported.
+- CRC-8 is SAE J1850: polynomial `0x1D`, initial value `0xFF`, final XOR `0xFF`. The check value for `"123456789"` is `0x4B`.
 
 ## Build, Test & Flash
 
@@ -86,6 +94,8 @@ ctest --preset default
 - **Auto-detect C6 vs C8 & Flash F103 via FTDI232 (`BOOT0=1`, `PA9`/`PA10`)**: `.\scripts\flash_f103_uart.ps1`
 - **Open Interactive FTDI232 Serial Console (`PA2`/`PA3` @ 115200 8N1)**: `.\scripts\serial_monitor.ps1`
 
+> Both boards must run firmware from the same commit. Since the CRC became standard SAE J1850, a mixed pair reports a CRC fault on every frame.
+
 See [docs/wiring.md](docs/wiring.md) for full pinout connections and [docs/cubemx-setup.md](docs/cubemx-setup.md) for the single-board `SILENT_LOOPBACK` bring-up guide and LED diagnostic codes.
 
 ## Repository Layout
@@ -97,6 +107,6 @@ firmware/linker/    Memory linker scripts for STM32F407VG, STM32F103C6, and STM3
 ecu-simulator/      STM32F103 (C6/C8) bare-metal BSP and ECU telemetry producer
 gateway-logger/     STM32F407 Discovery BSP, DMA1_Stream6 UART CLI, and gateway node
 scripts/            OpenOCD & AN3155 FTDI232 auto-detect flashers + serial console
-tests/              Host CTest suites (protocol_tests, gateway_logger_tests, ringbuf_tests)
+tests/              Host CTest suites: protocol, gateway logger, ring buffers, ECU simulator, bxCAN driver
 docs/               Hardware wiring and single-board loopback bring-up guides
 ```

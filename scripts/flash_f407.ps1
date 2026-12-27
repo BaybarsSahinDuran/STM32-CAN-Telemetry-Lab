@@ -8,8 +8,10 @@ $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $elfPath  = Join-Path $repoRoot "build/firmware/gateway_logger_f407vg.elf"
+. (Join-Path $PSScriptRoot "firmware_state.ps1")
 
-if ($Rebuild -or -not (Test-Path $elfPath)) {
+if ($Rebuild -or -not (Test-Path $elfPath) -or
+    (Get-FirmwareState $repoRoot "gateway_logger_f407vg.elf") -eq "stale") {
     Write-Host "[1/2] Building STM32F407VG Gateway firmware..." -ForegroundColor Cyan
     Push-Location $repoRoot
     try {

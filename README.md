@@ -100,7 +100,7 @@ To print what the gateway would log in a bench scenario, without any hardware:
 ```
 
 ### 3. Flash & Monitor Hardware
-- **Flash F407 Discovery (onboard ST-LINK USB)**: `.\scripts\flash_f407.ps1`
+- **Flash F407 Discovery (onboard ST-LINK USB)**: `.\scripts\flash_f407.ps1` (rebuilds first if the image is older than the sources; the F103 scripts only warn)
 - **Auto-detect C6 vs C8 & Flash F103 via FTDI232 (`BOOT0=1`, `PA9`/`PA10`)**: `.\scripts\flash_f103_uart.ps1`
 - **Open Interactive FTDI232 Serial Console (`PA2`/`PA3` @ 115200 8N1)**: `.\scripts\serial_monitor.ps1`
 

@@ -1,0 +1,148 @@
+name: CI
+
+# release.yml calls this workflow too, so a release passes exactly these jobs.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Not github.workflow: in a called workflow that is the name of the caller.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  host-tests:
+    name: Host tests (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu GCC
+            runner: ubuntu-24.04
+            cc: gcc
+            cflags: ""
+          - name: Ubuntu Clang
+            runner: ubuntu-24.04
+            cc: clang
+            cflags: ""
+          - name: Ubuntu Clang ASan+UBSan
+            runner: ubuntu-24.04
+            cc: clang
+            cflags: -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+          - name: Windows MinGW GCC
+            runner: windows-2025
+            cc: gcc
+            cflags: ""
+    env:
+      CC: ${{ matrix.cc }}
+      CFLAGS: ${{ matrix.cflags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show tool versions
+        run: |
+          "$CC" --version
+          cmake --version
+          ninja --version
+      - name: Configure
+        run: cmake --preset default -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build --preset default
+      - name: Test
+        run: ctest --preset default --no-tests=error
+      - name: Run the codec vector generator
+        run: ./build/default/codec_vectors > /dev/null
+
+  dbc:
+    name: DBC matches C codec
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tools/requirements.txt
+      - name: Install cantools
+        run: python -m pip install --disable-pip-version-check -r tools/requirements.txt
+      - name: Build the vector generator
+        run: |
+          cmake --preset default
+          cmake --build --preset default --target codec_vectors
+      # CMake adds this test only when it finds cantools, so "no tests" is an error here.
+      - name: Compare the DBC with the C codec
+        run: ctest --preset default --no-tests=error --verbose -R '^dbc_matches_codec$'
+
+  firmware:
+    name: Firmware (ARM GNU 12.2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TOOLCHAIN_NAME: arm-gnu-toolchain-12.2.mpacbti-rel1-x86_64-arm-none-eabi
+      TOOLCHAIN_BASE_URL: https://developer.arm.com/-/media/Files/downloads/gnu/12.2.mpacbti-rel1/binrel
+      TOOLCHAIN_SHA256: 17455a06c816031cc2c66243c117cba48463cd6a3a3fdfac7275b4e9c40eb314
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The archive is cached, not the unpacked tree, so its hash is checked on every run.
+      - name: Cache the ARM GNU toolchain archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/arm-toolchain-archive
+          key: arm-toolchain-${{ env.TOOLCHAIN_SHA256 }}
+      - name: Install the ARM GNU toolchain
+        run: |
+          archive="$HOME/arm-toolchain-archive/$TOOLCHAIN_NAME.tar.xz"
+          mkdir -p "$(dirname "$archive")" "$RUNNER_TEMP/arm-toolchain"
+          if [ ! -f "$archive" ]; then
+            curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+              --output "$archive" "$TOOLCHAIN_BASE_URL/$TOOLCHAIN_NAME.tar.xz"
+          fi
+          echo "$TOOLCHAIN_SHA256  $archive" | sha256sum --check --strict
+          tar -xf "$archive" -C "$RUNNER_TEMP/arm-toolchain" --strip-components=1
+          "$RUNNER_TEMP/arm-toolchain/bin/arm-none-eabi-gcc" --version
+          echo "$RUNNER_TEMP/arm-toolchain/bin" >> "$GITHUB_PATH"
+
+      # Git checkouts are not hashed again after a restore, so release builds fetch them.
+      - name: Cache the CMSIS sources
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/firmware/_deps
+          key: cmsis-${{ runner.os }}-${{ hashFiles('cmake/stm32_cmsis.cmake') }}
+
+      - name: Configure
+        run: cmake --preset firmware -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build all three images
+        run: cmake --build --preset firmware
+      - name: Upload the firmware
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware
+          path: |
+            build/firmware/*.elf
+            build/firmware/*.bin
+            build/firmware/*.hex
+            build/firmware/*.map
+          if-no-files-found: error
+          retention-days: 30
+      # After the upload, so that an image over budget can still be inspected.
+      - name: Check the size budget
+        run: python3 tools/check_size.py build/firmware

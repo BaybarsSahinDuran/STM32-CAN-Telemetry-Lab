@@ -1,0 +1,132 @@
+VERSION "0.2.0"
+
+
+NS_ :
+	NS_DESC_
+	CM_
+	BA_DEF_
+	BA_
+	VAL_
+	CAT_DEF_
+	CAT_
+	FILTER
+	BA_DEF_DEF_
+	EV_DATA_
+	ENVVAR_DATA_
+	SGTYPE_
+	SGTYPE_VAL_
+	BA_DEF_SGTYPE_
+	BA_SGTYPE_
+	SIG_TYPE_REF_
+	VAL_TABLE_
+	SIG_GROUP_
+	SIG_VALTYPE_
+	SIGTYPE_VALTYPE_
+	BO_TX_BU_
+	BA_DEF_REL_
+	BA_REL_
+	BA_DEF_DEF_REL_
+	BU_SG_REL_
+	BU_EV_REL_
+	BU_BO_REL_
+	SG_MUL_VAL_
+
+BS_:
+
+BU_: ECU_F103 GATEWAY_F407
+
+
+BO_ 256 TELEMETRY_POWERTRAIN: 8 ECU_F103
+ SG_ EngineSpeed : 0|16@1+ (1,0) [0|8000] "rpm" GATEWAY_F407
+ SG_ VehicleSpeed : 16|16@1+ (0.1,0) [0|300] "km/h" GATEWAY_F407
+ SG_ CoolantTemp : 32|8@1+ (1,-40) [-40|150] "degC" GATEWAY_F407
+ SG_ ThrottlePosition : 40|8@1+ (1,0) [0|100] "%" GATEWAY_F407
+ SG_ PowertrainCounter : 48|8@1+ (1,0) [0|255] "" GATEWAY_F407
+ SG_ PowertrainCrc : 56|8@1+ (1,0) [0|255] "" GATEWAY_F407
+
+BO_ 257 ECU_STATUS: 8 ECU_F103
+ SG_ EcuState : 0|8@1+ (1,0) [0|3] "" GATEWAY_F407
+ SG_ OverheatWarning : 8|1@1+ (1,0) [0|1] "" GATEWAY_F407
+ SG_ LowBattery : 9|1@1+ (1,0) [0|1] "" GATEWAY_F407
+ SG_ SensorFault : 10|1@1+ (1,0) [0|1] "" GATEWAY_F407
+ SG_ CanTxDrop : 11|1@1+ (1,0) [0|1] "" GATEWAY_F407
+ SG_ StatusFlagsReserved : 12|4@1+ (1,0) [0|0] "" GATEWAY_F407
+ SG_ BatteryVoltage : 16|16@1+ (1,0) [6000|18000] "mV" GATEWAY_F407
+ SG_ Uptime : 32|16@1+ (1,0) [0|65535] "s" GATEWAY_F407
+ SG_ StatusCounter : 48|8@1+ (1,0) [0|255] "" GATEWAY_F407
+ SG_ StatusCrc : 56|8@1+ (1,0) [0|255] "" GATEWAY_F407
+
+BO_ 512 GATEWAY_DIAGNOSTICS: 8 GATEWAY_F407
+ SG_ FaultTimeout : 0|1@1+ (1,0) [0|1] "" ECU_F103
+ SG_ FaultCrc : 1|1@1+ (1,0) [0|1] "" ECU_F103
+ SG_ FaultRange : 2|1@1+ (1,0) [0|1] "" ECU_F103
+ SG_ FaultCounter : 3|1@1+ (1,0) [0|1] "" ECU_F103
+ SG_ FaultStatusTimeout : 4|1@1+ (1,0) [0|1] "" ECU_F103
+ SG_ FaultFlagsReserved : 5|3@1+ (1,0) [0|0] "" ECU_F103
+ SG_ CrcErrorCount : 8|8@1+ (1,0) [0|255] "" ECU_F103
+ SG_ RangeErrorCount : 16|8@1+ (1,0) [0|255] "" ECU_F103
+ SG_ CounterErrorCount : 24|8@1+ (1,0) [0|255] "" ECU_F103
+ SG_ RxFrameCount : 32|16@1+ (1,0) [0|65535] "" ECU_F103
+ SG_ DiagCounter : 48|8@1+ (1,0) [0|255] "" ECU_F103
+ SG_ DiagCrc : 56|8@1+ (1,0) [0|255] "" ECU_F103
+
+
+CM_ "STM32 CAN Telemetry Lab. 500 kbit/s, 11-bit identifiers, 8 data bytes, little-endian signals. Derived from shared/telemetry_protocol.h and checked against the C codec by tools/check_dbc.py.";
+CM_ BU_ ECU_F103 "ECU simulator, STM32F103C6 or STM32F103C8.";
+CM_ BU_ GATEWAY_F407 "Gateway and logger, STM32F407VG Discovery.";
+CM_ BO_ 256 "Powertrain signals of the simulated ECU.";
+CM_ BO_ 257 "State and health of the simulated ECU.";
+CM_ BO_ 512 "Reception diagnostics of the gateway.";
+CM_ SG_ 256 CoolantTemp "Raw value is degC + 40. The C encoder sends raw 0xFF (215 degC, outside the valid range) for any temperature that does not fit in the byte.";
+CM_ SG_ 256 PowertrainCounter "Rolling counter, modulo 256, increments by one for every 0x100 frame the sender builds, so a frame that could not be queued leaves a gap. Each message has its own counter.";
+CM_ SG_ 256 PowertrainCrc "CRC-8 SAE J1850 over bytes 0 to 6: polynomial 0x1D, initial value 0xFF, final XOR 0xFF, not reflected. Check value for 123456789 is 0x4B.";
+CM_ SG_ 257 EcuState "Values above 3 are invalid. FAULT is reserved and is not sent by the simulator.";
+CM_ SG_ 257 CanTxDrop "At least one ECU frame could not be queued since the previous 0x101.";
+CM_ SG_ 257 StatusFlagsReserved "Must be 0. The receiver rejects the frame as out of range if any bit is set.";
+CM_ SG_ 257 Uptime "Seconds since the last reset, modulo 65536.";
+CM_ SG_ 257 StatusCounter "Rolling counter, modulo 256, increments by one for every 0x101 frame the sender builds, so a frame that could not be queued leaves a gap. Each message has its own counter.";
+CM_ SG_ 257 StatusCrc "CRC-8 SAE J1850 over bytes 0 to 6: polynomial 0x1D, initial value 0xFF, final XOR 0xFF, not reflected. Check value for 123456789 is 0x4B.";
+CM_ SG_ 512 FaultTimeout "No CRC-valid 0x100 within its reception timeout. All fault bits mean: active now, or raised since the previous 0x200.";
+CM_ SG_ 512 FaultCrc "A received frame failed the CRC check.";
+CM_ SG_ 512 FaultRange "A received frame had a valid CRC but a signal outside its valid range.";
+CM_ SG_ 512 FaultCounter "A rolling counter did not have the expected value.";
+CM_ SG_ 512 FaultStatusTimeout "No CRC-valid 0x101 within its reception timeout.";
+CM_ SG_ 512 FaultFlagsReserved "Must be 0. The receiver rejects the frame as out of range if any bit is set.";
+CM_ SG_ 512 CrcErrorCount "Saturates at 255.";
+CM_ SG_ 512 RangeErrorCount "Saturates at 255.";
+CM_ SG_ 512 CounterErrorCount "Saturates at 255.";
+CM_ SG_ 512 RxFrameCount "Valid 0x100 and 0x101 frames received, modulo 65536.";
+CM_ SG_ 512 DiagCounter "Rolling counter, modulo 256, increments by one for every 0x200 frame the sender builds, so a frame that could not be queued leaves a gap. Each message has its own counter.";
+CM_ SG_ 512 DiagCrc "CRC-8 SAE J1850 over bytes 0 to 6: polynomial 0x1D, initial value 0xFF, final XOR 0xFF, not reflected. Check value for 123456789 is 0x4B.";
+
+BA_DEF_ "BusType" STRING ;
+BA_DEF_ "Baudrate" INT 0 1000000;
+BA_DEF_ BO_ "GenMsgCycleTime" INT 0 65535;
+BA_DEF_ BO_ "GenMsgSendType" ENUM "Cyclic","NoMsgSendType";
+BA_DEF_ BO_ "RxTimeoutMs" INT 0 65535;
+BA_DEF_DEF_ "BusType" "CAN";
+BA_DEF_DEF_ "Baudrate" 500000;
+BA_DEF_DEF_ "GenMsgCycleTime" 0;
+BA_DEF_DEF_ "GenMsgSendType" "NoMsgSendType";
+BA_DEF_DEF_ "RxTimeoutMs" 0;
+BA_ "BusType" "CAN";
+BA_ "Baudrate" 500000;
+BA_ "GenMsgCycleTime" BO_ 256 20;
+BA_ "GenMsgCycleTime" BO_ 257 100;
+BA_ "GenMsgCycleTime" BO_ 512 500;
+BA_ "GenMsgSendType" BO_ 256 0;
+BA_ "GenMsgSendType" BO_ 257 0;
+BA_ "GenMsgSendType" BO_ 512 0;
+BA_ "RxTimeoutMs" BO_ 256 250;
+BA_ "RxTimeoutMs" BO_ 257 500;
+
+VAL_ 257 EcuState 0 "INIT" 1 "RUNNING" 2 "DERATED" 3 "FAULT" ;
+VAL_ 257 OverheatWarning 0 "INACTIVE" 1 "ACTIVE" ;
+VAL_ 257 LowBattery 0 "INACTIVE" 1 "ACTIVE" ;
+VAL_ 257 SensorFault 0 "INACTIVE" 1 "ACTIVE" ;
+VAL_ 257 CanTxDrop 0 "INACTIVE" 1 "ACTIVE" ;
+VAL_ 512 FaultTimeout 0 "INACTIVE" 1 "ACTIVE" ;
+VAL_ 512 FaultCrc 0 "INACTIVE" 1 "ACTIVE" ;
+VAL_ 512 FaultRange 0 "INACTIVE" 1 "ACTIVE" ;
+VAL_ 512 FaultCounter 0 "INACTIVE" 1 "ACTIVE" ;
+VAL_ 512 FaultStatusTimeout 0 "INACTIVE" 1 "ACTIVE" ;

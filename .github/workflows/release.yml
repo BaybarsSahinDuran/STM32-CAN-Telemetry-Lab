@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-test:
+    name: Build and test
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish
+    needs: build-and-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release and upload its files
+    steps:
+      - name: Download the firmware built by this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: firmware
+          path: dist
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          for image in gateway_logger_f407vg ecu_simulator_f103c6 ecu_simulator_f103c8; do
+            for file in "$image.elf" "$image.elf.bin" "$image.elf.hex" "$image.map"; do
+              test -s "$file" || { echo "::error::$file is missing"; exit 1; }
+              sha256sum "$file" >> SHA256SUMS
+            done
+          done
+          cat SHA256SUMS
+      # Fails if the release already exists, so published files are never replaced.
+      - name: Create the GitHub release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          options=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes)
+          if [[ "$TAG" == *-* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$TAG" "${options[@]}" -- *.elf *.bin *.hex *.map SHA256SUMS

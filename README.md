@@ -20,8 +20,11 @@ flowchart LR
   - Unified `bxCAN` driver ([bxcan_driver.c](firmware/common/bxcan_driver.c)) with `500 kbit/s` bit timing and wide resynchronization margin (SJW = BS2), `TXFP` chronological FIFO mailbox ordering, `ABOM` automatic ISO 11898-1 Bus-Off recovery, 32-bit hardware ID/mask filtering, and live `CAN_ESR` (`TEC`/`REC`/`LEC`/`BOFF`) health telemetry. A bus that is stuck at power-up is reported and joined automatically once it recovers. If the crystal does not start, the boards fall back to the internal HSI oscillator, which is only accurate enough for loopback mode; both boards report this.
   - Lock-free Single-Producer Single-Consumer ISR-to-main ring buffers ([can_ringbuf.c](shared/can_ringbuf.c), [byte_ringbuf.c](shared/byte_ringbuf.c)) with ARMv7-M `dmb` memory barriers and zero-copy contiguous DMA slice chaining.
   - Non-blocking `DMA1_Stream6` circular `USART2` transmitter + `RXNE` interrupt CLI ([uart_dma_f407.c](gateway-logger/Core/Src/uart_dma_f407.c)) — **0 µs CPU blocking** during 50 Hz UART logging.
-  - Dual `STM32F103` builds: both **Low-Density `STM32F103C6` (`32 KB Flash / 10 KB SRAM`, `_estack = 0x20002800`)** and **Medium-Density `STM32F103C8` (`64 KB Flash / 20 KB SRAM`)** are built side-by-side (`~4.2 KB` Flash, `< 1 KB` static RAM) with automatic silicon PID detection over FTDI232.
+  - Dual `STM32F103` builds: both **Low-Density `STM32F103C6` (`32 KB Flash / 10 KB SRAM`)** and **Medium-Density `STM32F103C8` (`64 KB Flash / 20 KB SRAM`)** are built side-by-side (about `5 KB` Flash each) with automatic silicon PID detection over FTDI232.
   - Built-in **1-Board `SILENT_LOOPBACK` Hardware Self-Test Mode** on `STM32F407 Discovery` (hold `PA0` for 1.2 s or send `loopback` over UART) so the entire `bxCAN` silicon path and fault scenarios can be exercised before external CAN transceivers are connected.
+- **Reliability layer on both nodes** ([docs/reliability.md](docs/reliability.md)): independent watchdog that is only refreshed by a healthy main loop, reset-cause report, and a HardFault crash record that survives the reset. The gateway prints it with a ready-made `addr2line` command; `crash test` and `hang test` demonstrate it.
+- **Virtual two-node bench** ([docs/virtual-bench.md](docs/virtual-bench.md)): the real ECU and gateway application code exchange frames over a simulated CAN bus with virtual time, drift, lost and corrupted frames.
+- **CAN database** ([dbc/telemetry.dbc](dbc/telemetry.dbc), [docs/can-database.md](docs/can-database.md)): an automatic check compares it with the C codec frame by frame.
 
 ## CAN Message Specification
 
@@ -38,7 +41,7 @@ flowchart LR
 | 2–3 | Vehicle speed | `uint16`, 0.1 km/h, little-endian | 0–300.0 km/h |
 | 4 | Coolant temperature | `uint8`, °C + 40 offset | -40–150 °C |
 | 5 | Throttle position | `uint8`, percent | 0–100 % |
-| 6 | Rolling counter | `uint8`, modulo 256 | increments every frame |
+| 6 | Rolling counter | `uint8`, modulo 256 | increments every period, also when a frame could not be queued |
 | 7 | CRC-8 | SAE J1850, bytes 0–6 | — |
 
 ### `0x101` (`ECU_STATUS`)
@@ -48,7 +51,7 @@ flowchart LR
 | 1 | Status flags | `uint8` bitmask (`OVERHEAT`, `LOW_BATT`, `SENSOR`, `TX_DROP`) | `0x00–0x0F` |
 | 2–3 | Battery voltage | `uint16`, mV, little-endian | 6000–18000 mV |
 | 4–5 | Uptime | `uint16`, seconds, little-endian | 0–65535 s |
-| 6 | Rolling counter | `uint8`, modulo 256 | increments every frame |
+| 6 | Rolling counter | `uint8`, modulo 256 | increments every period, also when a frame could not be queued |
 | 7 | CRC-8 | SAE J1850, bytes 0–6 | — |
 
 ### `0x200` (`GATEWAY_DIAGNOSTICS`)
@@ -59,7 +62,7 @@ flowchart LR
 | 2 | Range error count | `uint8`, saturating at 255 | 0–255 |
 | 3 | Counter error count | `uint8`, saturating at 255 | 0–255 |
 | 4–5 | Valid RX frame count | `uint16`, modulo 65536, little-endian | 0–65535 |
-| 6 | Rolling counter | `uint8`, modulo 256 | increments every frame |
+| 6 | Rolling counter | `uint8`, modulo 256 | increments every period, also when a frame could not be queued |
 | 7 | CRC-8 | SAE J1850, bytes 0–6 | — |
 
 ### How the gateway judges frames
@@ -89,6 +92,13 @@ cmake --build --preset default
 ctest --preset default
 ```
 
+The DBC check is part of `ctest` when Python has the packages from `tools/requirements.txt`; otherwise CMake reports that it is skipped.
+
+To print what the gateway would log in a bench scenario, without any hardware:
+```powershell
+.\build\default\bench_demo.exe ecu_lost
+```
+
 ### 3. Flash & Monitor Hardware
 - **Flash F407 Discovery (onboard ST-LINK USB)**: `.\scripts\flash_f407.ps1`
 - **Auto-detect C6 vs C8 & Flash F103 via FTDI232 (`BOOT0=1`, `PA9`/`PA10`)**: `.\scripts\flash_f103_uart.ps1`
@@ -98,15 +108,32 @@ ctest --preset default
 
 See [docs/wiring.md](docs/wiring.md) for full pinout connections and [docs/cubemx-setup.md](docs/cubemx-setup.md) for the single-board `SILENT_LOOPBACK` bring-up guide and LED diagnostic codes.
 
+## Verification Status
+
+| Level | Covers | Status |
+| --- | --- | --- |
+| Host unit tests | Codec, monitor, logger, ring buffers, ECU logic, crash record; `bxCAN` driver against simulated registers | automated |
+| Virtual bench | Real ECU and gateway application code over a simulated bus, compared with golden UART logs | automated |
+| DBC cross-check | `telemetry.dbc` against the C codec | automated |
+| Firmware build | All 3 images, warnings as errors, Flash/RAM budget ([docs/ci.md](docs/ci.md)) | automated |
+| Two boards on a real CAN bus | Transceivers, bit timing, bus-off recovery, watchdog and reset behaviour | **not done yet** |
+
 ## Repository Layout
 
 ```text
 shared/             HAL-independent protocol codecs, monitor, and lock-free ring buffers
-firmware/common/    Shared STM32 bxCAN register driver and zero-heap newlib stubs
+firmware/common/    Shared STM32 bxCAN register driver, watchdog and crash record, zero-heap newlib stubs
 firmware/linker/    Memory linker scripts for STM32F407VG, STM32F103C6, and STM32F103C8
 ecu-simulator/      STM32F103 (C6/C8) bare-metal BSP and ECU telemetry producer
 gateway-logger/     STM32F407 Discovery BSP, DMA1_Stream6 UART CLI, and gateway node
 scripts/            OpenOCD & AN3155 FTDI232 auto-detect flashers + serial console
-tests/              Host CTest suites: protocol, gateway logger, ring buffers, ECU simulator, bxCAN driver
-docs/               Hardware wiring and single-board loopback bring-up guides
+tests/              Host CTest suites; tests/bench/ holds the virtual two-node bench and golden logs
+dbc/                CAN database for CANdb++, SavvyCAN, cantools and similar tools
+tools/              Bench demo, DBC cross-check and firmware size check
+.github/workflows/  CI (host tests, sanitizers, DBC, firmware) and tagged releases
+docs/               Wiring, bring-up, reliability, virtual bench, CAN database and CI guides
 ```
+
+## License
+
+[MIT](LICENSE). The CMSIS files that CMake downloads for the firmware build keep their own licenses.

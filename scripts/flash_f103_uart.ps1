@@ -118,6 +118,8 @@ try {
     if (-not (Test-Path $binPath)) {
         throw "Firmware binary not found at $binPath. Run 'cmake --build --preset firmware' first."
     }
+    . (Join-Path $PSScriptRoot "firmware_state.ps1")
+    Show-StaleFirmwareWarning $repoRoot ((Split-Path -Leaf $binPath) -replace '\.bin$', '')
 
     [byte[]]$fw = [System.IO.File]::ReadAllBytes($binPath)
     Write-Host ("Erasing Flash and programming {0} ({1} bytes)..." -f (Split-Path -Leaf $binPath), $fw.Length) -ForegroundColor Cyan

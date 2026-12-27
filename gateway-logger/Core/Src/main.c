@@ -434,6 +434,7 @@ static void poll_user_button(uint32_t now_ms, bool ignore_initial_hold)
     static uint32_t last_change_ms;
     static uint32_t press_start_ms;
     static bool waiting_initial_release;
+    static bool status_pending;
     bool raw_now = bsp_f407_button_pressed();
 
     if (ignore_initial_hold) {
@@ -462,9 +463,15 @@ static void poll_user_button(uint32_t now_ms, bool ignore_initial_hold)
             if (loopback_running()) {
                 trigger_next_loopback_fault(now_ms);
             } else {
-                print_status();
+                status_pending = true;
             }
         }
+    }
+
+    /* Like a CLI command: wait until the whole reply fits into the UART ring */
+    if (status_pending && uart_dma_f407_tx_free() >= CLI_REPLY_MAX) {
+        status_pending = false;
+        print_status();
     }
 
     if (debounced_pressed && !long_handled &&

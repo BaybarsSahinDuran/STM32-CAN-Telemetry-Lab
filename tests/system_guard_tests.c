@@ -125,10 +125,14 @@ static size_t g_uart_len;
 static const char *g_uart_rx = "";
 static size_t g_uart_sent;
 static bool g_uart_stuck;
+static uint32_t g_uart_resume_pass; /* g_uart_stuck ends with this many passes left */
+static bool g_status_before_resume;
 static uint32_t g_max_uart_pending;
 static size_t g_sent_at_can_start;
 static uint32_t g_can_start_ms;
 static uint32_t g_passes_left;
+static uint32_t g_button_down_pass; /* PA0 is held from here ... */
+static uint32_t g_button_up_pass;   /* ... to here, in passes left */
 static uint32_t g_boot_uart_len;
 static bool g_hse = true;
 static bxcan_status_t g_can_result = BXCAN_OK;
@@ -144,7 +148,10 @@ uint32_t bsp_f407_apb1_hz(void) { return 42000000U; }
 bool bsp_f407_using_hse(void) { return g_hse; }
 void bsp_f407_led_set(f407_led_t led, bool on) { (void)led; (void)on; }
 void bsp_f407_led_toggle(f407_led_t led) { (void)led; }
-bool bsp_f407_button_pressed(void) { return false; }
+bool bsp_f407_button_pressed(void)
+{
+    return g_passes_left < g_button_down_pass && g_passes_left >= g_button_up_pass;
+}
 
 void uart_dma_f407_init(uint32_t apb1_clock_hz, uint32_t baudrate)
 {
@@ -257,6 +264,10 @@ void bxcan_get_health(can_bus_health_t *out_health)
     g_reloads_at_pass = reloads;
     g_switches_at_pass = g_mode_switches;
 
+    if (g_uart_stuck && g_passes_left == g_uart_resume_pass) {
+        g_uart_stuck = false;
+        g_status_before_resume = strstr(g_uart, "BUS     mode=") != NULL;
+    }
     if (g_passes_left-- == 0U) {
         longjmp(g_exit_main, 1);
     }
@@ -587,6 +598,30 @@ static void test_gateway_replies_never_overflow_the_uart(void)
     assert(g_max_uart_pending < UART_DMA_TX_RING_SIZE);
 }
 
+/* A short press on PA0 waits for the UART like the CLI, and is not lost */
+static void test_gateway_button_status_waits_for_uart(void)
+{
+    const char *reply;
+
+    hw_reset(0x14000000U);
+    make_record(&g_crash_record, true);
+    g_uart_stuck = true;
+    g_uart_resume_pass = 400U;
+    g_button_down_pass = 490U;
+    g_button_up_pass = 470U;
+    assert(run_gateway(500U, "") == 1);
+    g_button_down_pass = 0U;
+    g_button_up_pass = 0U;
+
+    assert(!g_uart_stuck);
+    assert(!g_status_before_resume);
+    reply = strstr(g_uart, "BUS     mode=");
+    assert(reply != NULL);
+    assert(strstr(reply, "last_reset=CRASH") != NULL);
+    assert(strstr(reply + 1, "BUS     mode=") == NULL);
+    assert(g_max_uart_pending < UART_DMA_TX_RING_SIZE);
+}
+
 static void test_gateway_main_loop_feeds_watchdog(void)
 {
     hw_reset(0x04000000U);
@@ -635,6 +670,7 @@ int main(void)
     test_gateway_boot_output_fits_uart_ring();
     test_gateway_sends_crash_report_before_can_start();
     test_gateway_replies_never_overflow_the_uart();
+    test_gateway_button_status_waits_for_uart();
     test_gateway_main_loop_feeds_watchdog();
     test_gateway_runs_one_command_per_pass();
     test_gateway_reset_demo_needs_exact_words();

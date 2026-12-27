@@ -25,7 +25,7 @@ $script:openColor = $null   # Colour of the partial line on screen, if there is 
 $script:lineOpen = $false
 
 function Get-LineColor([string]$line) {
-    if ($line -match "^FAULT") { return "Red" }
+    if ($line -match "^(FAULT|CRASH)") { return "Red" }
     if ($line -match "^WARN") { return "Magenta" }
     if ($line -match "^STATUS") { return "Cyan" }
     if ($line -match "^(BUS|INFO|INJECT|CMD)") { return "Yellow" }
